@@ -633,6 +633,117 @@ def test_live_fallback_chain_reports_model_used(monkeypatch):
     assert "gemini-3.8-flash" in (res["fallback_reason"] or "")
 
 
+def test_loitering_incident_starts_at_first_continuous_sighting(tmp_path: Path):
+    """Loitering incident starts at 14:00:00 (3m, 5 frames), not when threshold is crossed."""
+    db_path = tmp_path / "loiter_start.db"
+    db.rebuild_from_scenario("repeat_unknown_vehicle", db_path=db_path)
+
+    loiter_incs = [
+        a for a in db.get_alerts(db_path=db_path)
+        if "loitering" in a["rules_triggered"]
+    ]
+    assert len(loiter_incs) == 1
+    inc = loiter_incs[0]
+    assert inc["first_seen"] == "2026-12-22 14:00:00"
+    assert inc["last_seen"] == "2026-12-22 14:03:00"
+    assert inc["duration_seconds"] == 180
+    assert inc["frame_count"] == 5
+
+
+def test_repeat_vehicle_incident_shows_all_three_visits_and_times(tmp_path: Path):
+    """Repeat unknown vehicle incident lists all 3 visit timestamps in its reason."""
+    db_path = tmp_path / "repeat_times.db"
+    db.rebuild_from_scenario("repeat_unknown_vehicle", db_path=db_path)
+
+    veh_incs = [
+        a for a in db.get_alerts(db_path=db_path)
+        if "repeat_unknown_vehicle" in a["rules_triggered"]
+    ]
+    assert len(veh_incs) == 1
+    why = veh_incs[0]["why_fired"]
+    assert "09:05:00" in why
+    assert "11:40:00" in why
+    assert "15:20:00" in why
+
+
+def test_actions_only_human_review_no_tactical_words():
+    """Actions must only suggest review/verify/check logs — no intercept, spotlight, or audio."""
+    import scenarios
+
+    forbidden = ("intercept", "confront", "spotlight", "siren", "audio warning", "alarm")
+    for rule_name, (exp, action) in scenarios.DEMO_ALERT_EXPLANATIONS.items():
+        act_low = action.lower()
+        for word in forbidden:
+            assert word not in act_low, f"Forbidden word '{word}' found in {rule_name} action: {action}"
+
+    llm_src = Path("llm.py").read_text(encoding="utf-8").lower()
+    assert "review footage" in llm_src
+    assert "verify identity" in llm_src
+    assert "check logs" in llm_src
+
+
+def test_event_logs_label_rule_entries_as_rules(tmp_path: Path):
+    """Event log rows must be labeled mode='rules', never 'demo'."""
+    db_path = tmp_path / "logs_mode.db"
+    db.rebuild_from_scenario("night_intruder", db_path=db_path)
+
+    logs = db.get_event_logs(db_path=db_path)
+    assert len(logs) > 0
+    assert all(log["mode"] == "rules" for log in logs)
+
+
+def test_upload_image_updates_frame_count_and_search_immediately():
+    """app.py must persist last upload result and call st.rerun() so counts/search refresh at once."""
+    app_src = Path("app.py").read_text(encoding="utf-8")
+    upload_section = app_src.split("# --- Image Upload Tab ---", 1)[1].split("# --- Chat Tab ---", 1)[0]
+    assert "st.rerun()" in upload_section
+    assert "last_upload_result" in upload_section
+
+
+def test_no_raw_api_error_text_rendered_on_screen():
+    """Screens must never display raw API fallback_reason / error text to users."""
+    app_src = Path("app.py").read_text(encoding="utf-8")
+    assert "{fallback_note}" not in app_src
+    assert 'res["fallback_reason"]' not in app_src
+    assert 'ans["fallback_reason"]' not in app_src
+
+
+def test_unlisted_fedex_van_labeled_unverified(tmp_path: Path):
+    """A delivery van with a FedEx logo but unlisted plate must be explicitly labeled 'unverified'."""
+    db_path = tmp_path / "unverified_van.db"
+    db.rebuild_from_scenario("repeat_unknown_vehicle", db_path=db_path)
+
+    fedex_frames = db.search_frames(query="BAD-0001", db_path=db_path)
+    assert len(fedex_frames) == 1
+    assert fedex_frames[0]["is_known_van"] is False
+
+    logs = [
+        log for log in db.get_event_logs(db_path=db_path)
+        if log["frame_id"] == fedex_frames[0]["id"]
+    ]
+    assert len(logs) == 1
+    assert "unverified" in logs[0]["message"].lower()
+
+    # Also verify rules.evaluate_frame tags it unverified
+    decision = rules.evaluate_frame(
+        {
+            "timestamp": "2026-12-22 16:45:00",
+            "location": "main_gate",
+            "altitude_m": 11.0,
+            "raw_text": "white Ford Transit delivery van with FedEx logo, plate BAD-0001",
+            "object_type": "vehicle",
+            "object_id": "vehicle_fake_fedex",
+            "description": "white Ford Transit delivery van FedEx",
+            "plate": "BAD-0001",
+            "confidence": 0.90,
+        },
+        history=[],
+    )
+    assert decision["is_known_van"] is False
+    assert decision["is_unverified_van"] is True
+
+
+
 def test_langgraph_pipeline_and_grounded_chat_no_data(tmp_path: Path):
     """LangGraph flow runs perceive->remember->decide->act and chat says when no data matches."""
     import agent

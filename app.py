@@ -201,7 +201,7 @@ def _rebuild_scenario(scenario_name: str, use_live: bool, api_key: str | None) -
 
     # Clear cached summary/chat for the new scenario
     st.session_state.pop("summary_cache", None)
-    st.session_state["last_fallback_reason"] = mem_res.get("error")
+    st.session_state["last_fallback_reason"] = bool(mem_res.get("error"))
     st.session_state["memory_collection"] = mem_res.get("collection") or "unavailable"
     st.session_state["memory_mode"] = mem_res.get("mode", "demo")
 
@@ -218,7 +218,7 @@ def _rebuild_scenario(scenario_name: str, use_live: bool, api_key: str | None) -
                 model_used=exp.get("model_used") or exp["source"],
             )
             if exp["fallback_reason"]:
-                st.session_state["last_fallback_reason"] = exp["fallback_reason"]
+                st.session_state["last_fallback_reason"] = True
 
 
 def _get_summary(scenario_name: str, frames: list[dict], incidents: list[dict], use_live: bool, api_key: str | None) -> dict:
@@ -311,22 +311,24 @@ def main() -> None:
     if selected != active_scenario:
         st.session_state["active_scenario"] = selected
         st.session_state["chat_history"] = []
+        st.session_state.pop("last_upload_result", None)
         _rebuild_scenario(selected, use_live, api_key)
         st.rerun()
 
     if reset_clicked:
         st.session_state["chat_history"] = []
+        st.session_state.pop("last_upload_result", None)
         _rebuild_scenario(active_scenario, use_live, api_key)
         st.rerun()
 
     if api_key and use_live and fallback_note:
         if effective_ai_live:
-            note_title = f"Fallback notice (answered by {active_model}):"
+            note_msg = f"Primary model unavailable; answered by {active_model}."
         else:
-            note_title = "Fallback notice (showing Demo fallback):"
+            note_msg = "Live AI is temporarily unavailable. Showing saved Demo output."
         st.markdown(
-            f'<div class="card"><span class="muted"><strong>{note_title}</strong> '
-            f'{fallback_note}</span></div>',
+            f'<div class="card"><span class="muted"><strong>Notice:</strong> '
+            f'{note_msg}</span></div>',
             unsafe_allow_html=True,
         )
 
@@ -386,7 +388,7 @@ def main() -> None:
                 api_key=api_key,
             )
             if res.get("fallback_reason"):
-                st.session_state["last_fallback_reason"] = res["fallback_reason"]
+                st.session_state["last_fallback_reason"] = True
             st.rerun()
 
     # One-sentence summary card
@@ -562,24 +564,38 @@ def main() -> None:
                             src_label = f"LIVE Vision · {model_lbl}" if res.get("llm_source") == "live" else "DEMO fallback"
                             parsed = res["parsed_frame"]
                             dec = res["decision"]
-                            st.markdown(
-                                f'<div class="card">'
-                                f'<div class="kpi-label">Analyzed via {src_label}</div>'
-                                f'<div><strong>Detected:</strong> {parsed["raw_text"]} '
-                                f'(type: <code>{parsed["object_type"]}</code>, conf: {int(parsed["confidence"]*100)}%)</div>'
-                                f'<div class="muted" style="margin-top:0.2rem;">'
-                                f'Rule result: {"Incident " + str(dec["severity"]) if dec["alert"] else "Logged only (no incident)"}'
-                                f'</div>'
-                                f'</div>',
-                                unsafe_allow_html=True,
-                            )
-                            if res.get("fallback_reason"):
-                                st.markdown(f'<span class="muted">Fallback reason: {res["fallback_reason"]}</span>', unsafe_allow_html=True)
+                            st.session_state["last_upload_result"] = {
+                                "image_name": up_file.name,
+                                "src_label": src_label,
+                                "raw_text": parsed["raw_text"],
+                                "object_type": parsed["object_type"],
+                                "confidence_pct": int(parsed["confidence"] * 100),
+                                "rule_result": f"Incident {dec['severity']}" if dec["alert"] else "Logged only (no incident)",
+                                "used_fallback": bool(res.get("fallback_reason")),
+                                "was_live": res.get("llm_source") == "live",
+                            }
+                            st.rerun()
                         except ValueError as exc:
                             st.markdown(
                                 f'<div class="card"><span class="muted"><strong>Invalid image:</strong> {exc}</span></div>',
                                 unsafe_allow_html=True,
                             )
+
+        last_up = st.session_state.get("last_upload_result")
+        if last_up:
+            st.markdown(
+                f'<div class="card">'
+                f'<div class="kpi-label">Last analyzed: {last_up["image_name"]} · {last_up["src_label"]}</div>'
+                f'<div><strong>Detected:</strong> {last_up["raw_text"]} '
+                f'(type: <code>{last_up["object_type"]}</code>, conf: {last_up["confidence_pct"]}%)</div>'
+                f'<div class="muted" style="margin-top:0.2rem;">'
+                f'Rule result: {last_up["rule_result"]}'
+                f'</div>'
+                f'</div>',
+                unsafe_allow_html=True,
+            )
+            if last_up["used_fallback"] and not last_up["was_live"]:
+                st.markdown('<span class="muted">Live vision was temporarily unavailable; saved as low-confidence Demo fallback for review.</span>', unsafe_allow_html=True)
 
     # --- Chat Tab ---
     with tab_chat:
@@ -602,8 +618,8 @@ def main() -> None:
             src = ans["source"].upper()
             model_used = ans.get("model_used") or ans["source"]
             meta = f"Source: {src} · Model: {model_used} · Matched {len(ans['matched_incidents'])} incident(s), {len(ans['matched_frames'])} frame(s)"
-            if ans.get("fallback_reason"):
-                meta += f" · Fallback: {ans['fallback_reason']}"
+            if ans.get("fallback_reason") and ans["source"] != "live":
+                meta += " · Live AI unavailable — answered from stored events"
             st.session_state["chat_history"].append(
                 {"role": "assistant", "content": ans["answer"], "meta": meta}
             )

@@ -290,27 +290,27 @@ DEMO_ALERT_EXPLANATIONS = {
     "night_gate_person": (
         "[DEMO] A person was spotted at the main gate during quiet night hours (22:00-05:00), "
         "when normal visitor traffic is not expected.",
-        "Review the clip immediately, verify the gate is locked, and contact security or local authorities if unrecognized.",
+        "Review the recorded footage, verify the person's identity, and check gate access logs.",
     ),
     "loitering": (
         "[DEMO] The same person stayed in one zone for longer than 2 minutes, which can indicate "
         "scouting or waiting near an entry point.",
-        "Keep monitoring the zone and verify whether the person is an expected visitor or contractor.",
+        "Review the footage from this zone, verify identity, and check scheduled visitor or contractor logs.",
     ),
     "repeat_unknown_vehicle": (
         "[DEMO] An unlisted vehicle was observed 3 or more times on the same day, which may "
         "indicate casing or repeated unauthorized visits.",
-        "Save the license plate and timestamps, check entry logs, and continue watching for another pass.",
+        "Review the plate and visit timestamps, check entry logs, and verify whether the vehicle is authorized.",
     ),
     "known_van_night_review": (
         "[DEMO] Even though this delivery van matches the allowlist, arriving during night hours "
         "(22:00-05:00) is unusual and should be double-checked by a person.",
-        "Confirm whether an overnight delivery was scheduled and check the driver/drop-off footage.",
+        "Review the drop-off footage, verify the driver's identity, and check logs for a scheduled overnight delivery.",
     ),
     "low_confidence_review": (
         "[DEMO] The detection confidence fell below the safety threshold, so the system cannot "
         "reliably classify what it saw.",
-        "Inspect the captured frame manually to dismiss a false alarm or escalate if it looks suspicious.",
+        "Review the captured frame manually and check related logs before confirming or dismissing.",
     ),
 }
 

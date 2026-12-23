@@ -143,6 +143,8 @@ def generate_alert_explanation(
         f"Exact reasons:\n- " + "\n- ".join(reasons_list) + "\n\n"
         "Respond with JSON only using keys \"explanation\" and \"recommended_action\". "
         "Your explanation AND recommended_action MUST explicitly cover EVERY rule matched above. "
+        "Only suggest actions a person can do: review footage, verify identity, check logs. "
+        "Never suggest intercepting, confronting, spotlights, sirens, or audio warnings. "
         "Keep each field to 1-2 short sentences."
     )
     try:

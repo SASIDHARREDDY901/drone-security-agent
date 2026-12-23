@@ -60,6 +60,21 @@ def is_known_delivery_van(plate: str | None, description: str | None) -> bool:
     return False
 
 
+_DELIVERY_BRAND_KEYWORDS = ("fedex", "ups", "dhl", "amazon", "usps", "delivery van")
+
+
+def is_unverified_branded_van(
+    plate: str | None,
+    description: str | None,
+    raw_text: str | None = None,
+) -> bool:
+    """Return True if a vehicle looks like a delivery/branded van but is NOT on the allowlist."""
+    if is_known_delivery_van(plate, description):
+        return False
+    combined = f"{_normalize_text(description)} {_normalize_text(raw_text)}"
+    return any(kw in combined for kw in _DELIVERY_BRAND_KEYWORDS)
+
+
 def get_vehicle_key(frame: dict) -> str:
     """Build a stable key to count repeat sightings of the same vehicle."""
     plate = _normalize_plate(frame.get("plate"))
@@ -105,6 +120,9 @@ def evaluate_frame(frame: dict, history: list[dict]) -> dict:
 
     hits: list[dict] = []
     known_van = False
+    unverified_van = False
+    visit_first_seen: str | None = None
+    visit_frame_count: int = 1
 
     # Rule 1: Person at main gate between 22:00 and 05:00 -> HIGH
     if object_type == "person" and location == config.MAIN_GATE_ZONE and night:
@@ -143,6 +161,8 @@ def evaluate_frame(frame: dict, history: list[dict]) -> dict:
             first_seen_dt = prior_same_zone_dts[-1]
             elapsed = (current_dt - first_seen_dt).total_seconds()
             if elapsed > config.LOITERING_SECONDS:
+                visit_first_seen = first_seen_dt.strftime("%Y-%m-%d %H:%M:%S")
+                visit_frame_count = len(prior_same_zone_dts) + 1
                 loiter_sev = "HIGH" if night else "MEDIUM"
                 period = "night hours (22:00-05:00)" if night else "daytime"
                 hits.append(
@@ -178,6 +198,9 @@ def evaluate_frame(frame: dict, history: list[dict]) -> dict:
                 )
             # Known delivery van in daytime: log only (no alert from vehicle rule)
         else:
+            unverified_van = is_unverified_branded_van(
+                plate, description, frame.get("raw_text")
+            )
             veh_key = get_vehicle_key(frame)
             same_day_sightings: list[tuple[datetime, str]] = []
             for prev in history:
@@ -193,10 +216,8 @@ def evaluate_frame(frame: dict, history: list[dict]) -> dict:
                         (prev_dt, _normalize_text(prev.get("location")))
                     )
 
-            # Group consecutive frames into distinct visits.
-            # A new visit starts when the vehicle leaves the zone OR after
-            # a gap longer than VEHICLE_VISIT_GAP_SECONDS.
-            visit_count = 0
+            # Group consecutive frames into distinct visits and record each visit time.
+            visit_times: list[str] = []
             last_dt: datetime | None = None
             last_loc: str | None = None
             for s_dt, s_loc in same_day_sightings:
@@ -205,7 +226,7 @@ def evaluate_frame(frame: dict, history: list[dict]) -> dict:
                     or s_loc != last_loc
                     or (s_dt - last_dt).total_seconds() > config.VEHICLE_VISIT_GAP_SECONDS
                 ):
-                    visit_count += 1
+                    visit_times.append(s_dt.strftime("%H:%M:%S"))
                 last_dt = s_dt
                 last_loc = s_loc
 
@@ -215,17 +236,21 @@ def evaluate_frame(frame: dict, history: list[dict]) -> dict:
                 or (current_dt - last_dt).total_seconds() > config.VEHICLE_VISIT_GAP_SECONDS
             )
             if is_new_visit:
-                visit_count += 1
+                visit_times.append(current_dt.strftime("%H:%M:%S"))
 
+            visit_count = len(visit_times)
             if is_new_visit and visit_count >= config.REPEAT_UNKNOWN_VEHICLE_THRESHOLD:
                 gap_min = config.VEHICLE_VISIT_GAP_SECONDS // 60
+                veh_label = "Unverified vehicle" if unverified_van else "Unknown vehicle"
+                times_str = ", ".join(visit_times)
                 hits.append(
                     {
                         "rule": "repeat_unknown_vehicle",
                         "severity": "MEDIUM",
                         "reason": (
-                            f"Unknown vehicle '{veh_key}' made {visit_count} distinct visits on "
-                            f"{current_day} (threshold: {config.REPEAT_UNKNOWN_VEHICLE_THRESHOLD}+, "
+                            f"{veh_label} '{veh_key}' made {visit_count} distinct visits on "
+                            f"{current_day} at {times_str} "
+                            f"(threshold: {config.REPEAT_UNKNOWN_VEHICLE_THRESHOLD}+, "
                             f"new visit gap > {gap_min}m or zone change)."
                         ),
                         "needs_review": False,
@@ -256,7 +281,10 @@ def evaluate_frame(frame: dict, history: list[dict]) -> dict:
             "why_fired": "",
             "needs_review": False,
             "is_known_van": known_van,
+            "is_unverified_van": unverified_van,
             "is_night": night,
+            "visit_first_seen": None,
+            "visit_frame_count": 1,
         }
 
     # Combine all matching rules into ONE alert with the highest severity
@@ -278,5 +306,8 @@ def evaluate_frame(frame: dict, history: list[dict]) -> dict:
         "why_fired": " | ".join(reasons),
         "needs_review": needs_review,
         "is_known_van": known_van,
+        "is_unverified_van": unverified_van,
         "is_night": night,
+        "visit_first_seen": visit_first_seen,
+        "visit_frame_count": visit_frame_count,
     }

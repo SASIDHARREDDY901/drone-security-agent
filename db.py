@@ -193,11 +193,12 @@ def ingest_frame(
         )
         frame_id = cur.lastrowid
 
-        # Write event log entry
+        # Write event log entry (rule-engine logs are always labeled "rules", not "demo")
         if decision["alert"]:
             level = decision["severity"]
+            unv = "[UNVERIFIED] " if decision.get("is_unverified_van") else ""
             log_msg = (
-                f"[{level}] {frame['raw_text']} @ {frame['location']} "
+                f"[{level}] {unv}{frame['raw_text']} @ {frame['location']} "
                 f"({decision['why_fired']})"
             )
         elif decision["is_known_van"]:
@@ -206,6 +207,12 @@ def ingest_frame(
                 f"[LOG ONLY] Known delivery van '{frame.get('plate')}' at "
                 f"{frame['location']} (daytime)."
             )
+        elif decision.get("is_unverified_van"):
+            level = "INFO"
+            log_msg = (
+                f"[LOG] [UNVERIFIED] {frame['raw_text']} @ {frame['location']} "
+                "(plate not on allowlist)."
+            )
         else:
             level = "INFO"
             log_msg = f"[LOG] {frame['raw_text']} @ {frame['location']}."
@@ -213,9 +220,9 @@ def ingest_frame(
         conn.execute(
             """
             INSERT INTO event_logs (frame_id, scenario, timestamp, level, message, mode)
-            VALUES (?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, 'rules')
             """,
-            (frame_id, scenario, frame["timestamp"], level, log_msg, mode),
+            (frame_id, scenario, frame["timestamp"], level, log_msg),
         )
 
         alert_id = None
@@ -270,8 +277,16 @@ def ingest_frame(
                     final_status = existing_row["status"]
 
                 first_dt = rules.parse_timestamp(existing_row["first_seen"])
+                if decision.get("visit_first_seen"):
+                    visit_dt = rules.parse_timestamp(decision["visit_first_seen"])
+                    if visit_dt < first_dt:
+                        first_dt = visit_dt
+                final_first_seen = first_dt.strftime("%Y-%m-%d %H:%M:%S")
                 duration_sec = max(0, int(round((current_dt - first_dt).total_seconds())))
-                new_frame_count = int(existing_row["frame_count"]) + 1
+                new_frame_count = max(
+                    int(existing_row["frame_count"]) + 1,
+                    int(decision.get("visit_frame_count") or 1),
+                )
                 merged_needs_review = int(
                     bool(existing_row["needs_review"]) or bool(decision["needs_review"])
                 )
@@ -298,6 +313,7 @@ def ingest_frame(
                     UPDATE alerts
                     SET frame_id = ?,
                         timestamp = ?,
+                        first_seen = ?,
                         last_seen = ?,
                         duration_seconds = ?,
                         frame_count = ?,
@@ -315,6 +331,7 @@ def ingest_frame(
                     (
                         frame_id,
                         frame["timestamp"],
+                        final_first_seen,
                         frame["timestamp"],
                         duration_sec,
                         new_frame_count,
@@ -345,6 +362,16 @@ def ingest_frame(
                     final_exp = explanation
                     final_act = recommended_action
 
+                init_first_seen = frame["timestamp"]
+                init_duration = 0
+                init_frame_count = 1
+                if decision.get("visit_first_seen"):
+                    visit_dt = rules.parse_timestamp(decision["visit_first_seen"])
+                    if visit_dt <= current_dt:
+                        init_first_seen = visit_dt.strftime("%Y-%m-%d %H:%M:%S")
+                        init_duration = max(0, int(round((current_dt - visit_dt).total_seconds())))
+                        init_frame_count = max(1, int(decision.get("visit_frame_count") or 1))
+
                 alert_cur = conn.execute(
                     """
                     INSERT INTO alerts (
@@ -354,15 +381,17 @@ def ingest_frame(
                         why_fired, needs_review, status,
                         explanation, recommended_action, mode
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, 0, 1, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?)
                     """,
                     (
                         frame_id,
                         scenario,
                         incident_key,
                         frame["timestamp"],
+                        init_first_seen,
                         frame["timestamp"],
-                        frame["timestamp"],
+                        init_duration,
+                        init_frame_count,
                         frame["location"],
                         decision["severity"],
                         json.dumps(merged_rules),
