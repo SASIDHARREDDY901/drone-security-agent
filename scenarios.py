@@ -325,14 +325,28 @@ def get_scenario_frames(scenario_name: str) -> list[dict]:
 
 
 def get_demo_explanation(rules_triggered: list[str]) -> tuple[str, str]:
-    """Return a saved (explanation, recommended_action) pair for Demo mode."""
+    """Return a saved (explanation, recommended_action) pair covering ALL matched rules."""
     if not rules_triggered:
         return ("", "")
-    # Pick the explanation matching the first highest-priority rule listed
-    primary = rules_triggered[0]
-    if primary in DEMO_ALERT_EXPLANATIONS:
-        return DEMO_ALERT_EXPLANATIONS[primary]
-    return (
-        "[DEMO] One or more deterministic security rules matched this event.",
-        "Review the recorded frame and confirm or dismiss the alert.",
-    )
+
+    explanations: list[str] = []
+    actions: list[str] = []
+    seen: set[str] = set()
+
+    for rule_name in rules_triggered:
+        if rule_name in seen:
+            continue
+        seen.add(rule_name)
+        if rule_name in DEMO_ALERT_EXPLANATIONS:
+            exp, act = DEMO_ALERT_EXPLANATIONS[rule_name]
+            # Strip repeated [DEMO] prefix on individual pieces; add once at the start
+            exp_clean = exp.removeprefix("[DEMO] ").strip()
+            explanations.append(exp_clean)
+            actions.append(act.strip())
+        else:
+            explanations.append(f"Deterministic rule '{rule_name}' matched this event.")
+            actions.append("Review the recorded frame and confirm or dismiss the incident.")
+
+    combined_exp = "[DEMO] " + " ".join(explanations)
+    combined_act = " ".join(dict.fromkeys(actions))
+    return (combined_exp, combined_act)

@@ -1,4 +1,4 @@
-"""SQLite storage, rebuild-on-startup logic, and search helpers."""
+"""SQLite storage with incident grouping, rebuild-on-startup, and search helpers."""
 
 import json
 import sqlite3
@@ -63,7 +63,12 @@ def init_db(db_path: Path | str = config.DB_PATH, rebuild: bool = False) -> None
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 frame_id INTEGER NOT NULL,
                 scenario TEXT NOT NULL,
+                incident_key TEXT NOT NULL,
                 timestamp TEXT NOT NULL,
+                first_seen TEXT NOT NULL,
+                last_seen TEXT NOT NULL,
+                duration_seconds INTEGER NOT NULL DEFAULT 0,
+                frame_count INTEGER NOT NULL DEFAULT 1,
                 location TEXT NOT NULL,
                 severity TEXT NOT NULL,
                 rules_json TEXT NOT NULL,
@@ -80,6 +85,59 @@ def init_db(db_path: Path | str = config.DB_PATH, rebuild: bool = False) -> None
         )
 
 
+def _build_incident_key(frame: dict) -> str:
+    """Stable key grouping repeated alerts for one person/vehicle in one zone."""
+    obj_type = str(frame.get("object_type") or "unknown").strip().lower()
+    loc = str(frame.get("location") or "").strip().lower()
+    if obj_type == "vehicle":
+        entity = rules.get_vehicle_key(frame).lower()
+    else:
+        entity = (
+            str(frame.get("object_id") or "").strip().lower()
+            or str(frame.get("description") or "").strip().lower()
+            or "unknown"
+        )
+    return f"{obj_type}:{entity}:{loc}"
+
+
+def _incident_gap_seconds(object_type: str) -> int:
+    if str(object_type).strip().lower() == "vehicle":
+        return config.VEHICLE_VISIT_GAP_SECONDS
+    return config.LOITERING_MAX_GAP_SECONDS
+
+
+def _merge_rules_and_reasons(
+    existing_rules: list[str],
+    existing_reasons: list[str],
+    new_rules: list[str],
+    new_reasons: list[str],
+) -> tuple[list[str], list[str]]:
+    """Keep all triggered rules; update reason text if a rule re-fires with newer details."""
+    reason_map: dict[str, str] = {}
+    for idx, rule_name in enumerate(existing_rules):
+        if idx < len(existing_reasons):
+            reason_map[rule_name] = existing_reasons[idx]
+    for idx, rule_name in enumerate(new_rules):
+        if idx < len(new_reasons):
+            reason_map[rule_name] = new_reasons[idx]
+
+    # Sort highest-severity rules first for consistent display
+    rule_priority = {
+        "night_gate_person": 3,
+        "loitering": 2,
+        "repeat_unknown_vehicle": 2,
+        "known_van_night_review": 1,
+        "low_confidence_review": 1,
+    }
+    merged_rules = sorted(
+        reason_map.keys(),
+        key=lambda r: rule_priority.get(r, 0),
+        reverse=True,
+    )
+    merged_reasons = [reason_map[r] for r in merged_rules]
+    return merged_rules, merged_reasons
+
+
 def ingest_frame(
     frame: dict,
     scenario: str = "custom",
@@ -87,7 +145,7 @@ def ingest_frame(
     explanation: str | None = None,
     recommended_action: str | None = None,
 ) -> dict:
-    """Evaluate rules for a frame, persist frame/log/alert in SQLite, and return result."""
+    """Evaluate rules, store frame/log, and create or update a grouped incident."""
     init_db(db_path, rebuild=False)
     mode = frame.get("mode", "demo")
 
@@ -160,51 +218,199 @@ def ingest_frame(
         )
 
         alert_id = None
-        if decision["alert"]:
-            if explanation is None or recommended_action is None:
-                if mode == "demo":
-                    demo_exp, demo_act = scenarios.get_demo_explanation(
-                        decision["rules_triggered"]
-                    )
-                    explanation = demo_exp if explanation is None else explanation
-                    recommended_action = (
-                        demo_act if recommended_action is None else recommended_action
-                    )
-                else:
-                    explanation = explanation or ""
-                    recommended_action = recommended_action or ""
+        incident_updated = False
+        severity_escalated = False
 
-            alert_cur = conn.execute(
+        if decision["alert"]:
+            incident_key = _build_incident_key(frame)
+            max_gap = _incident_gap_seconds(frame.get("object_type", "unknown"))
+            current_dt = rules.parse_timestamp(frame["timestamp"])
+
+            existing_row = conn.execute(
                 """
-                INSERT INTO alerts (
-                    frame_id, scenario, timestamp, location, severity,
-                    rules_json, reasons_json, why_fired, needs_review,
-                    status, explanation, recommended_action, mode
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?)
+                SELECT * FROM alerts
+                WHERE scenario = ? AND incident_key = ?
+                ORDER BY last_seen DESC, id DESC
+                LIMIT 1
                 """,
-                (
-                    frame_id,
-                    scenario,
-                    frame["timestamp"],
-                    frame["location"],
-                    decision["severity"],
-                    json.dumps(decision["rules_triggered"]),
-                    json.dumps(decision["reasons"]),
-                    decision["why_fired"],
-                    int(decision["needs_review"]),
-                    explanation,
-                    recommended_action,
-                    mode,
-                ),
-            )
-            alert_id = alert_cur.lastrowid
+                (scenario, incident_key),
+            ).fetchone()
+
+            reuse_existing = False
+            if existing_row is not None:
+                last_dt = rules.parse_timestamp(existing_row["last_seen"])
+                gap = (current_dt - last_dt).total_seconds()
+                if 0 <= gap <= max_gap:
+                    reuse_existing = True
+
+            if reuse_existing and existing_row is not None:
+                alert_id = existing_row["id"]
+                incident_updated = True
+                old_rules = json.loads(existing_row["rules_json"])
+                old_reasons = json.loads(existing_row["reasons_json"])
+                merged_rules, merged_reasons = _merge_rules_and_reasons(
+                    old_rules,
+                    old_reasons,
+                    decision["rules_triggered"],
+                    decision["reasons"],
+                )
+                merged_why = " | ".join(merged_reasons)
+
+                old_sev = existing_row["severity"]
+                new_sev = decision["severity"]
+                if config.SEVERITY_RANK[new_sev] > config.SEVERITY_RANK[old_sev]:
+                    final_sev = new_sev
+                    severity_escalated = True
+                    # Severity rose -> reopen even if previously confirmed/dismissed
+                    final_status = "open"
+                else:
+                    final_sev = old_sev
+                    # Keep confirmed/dismissed/open status unchanged
+                    final_status = existing_row["status"]
+
+                first_dt = rules.parse_timestamp(existing_row["first_seen"])
+                duration_sec = max(0, int(round((current_dt - first_dt).total_seconds())))
+                new_frame_count = int(existing_row["frame_count"]) + 1
+                merged_needs_review = int(
+                    bool(existing_row["needs_review"]) or bool(decision["needs_review"])
+                )
+
+                # Update explanation & action so ALL merged rules are covered
+                if explanation is None or recommended_action is None:
+                    if mode == "demo":
+                        demo_exp, demo_act = scenarios.get_demo_explanation(merged_rules)
+                        final_exp = demo_exp if explanation is None else explanation
+                        final_act = demo_act if recommended_action is None else recommended_action
+                    else:
+                        final_exp = existing_row["explanation"] if explanation is None else explanation
+                        final_act = (
+                            existing_row["recommended_action"]
+                            if recommended_action is None
+                            else recommended_action
+                        )
+                else:
+                    final_exp = explanation
+                    final_act = recommended_action
+
+                conn.execute(
+                    """
+                    UPDATE alerts
+                    SET frame_id = ?,
+                        timestamp = ?,
+                        last_seen = ?,
+                        duration_seconds = ?,
+                        frame_count = ?,
+                        severity = ?,
+                        rules_json = ?,
+                        reasons_json = ?,
+                        why_fired = ?,
+                        needs_review = ?,
+                        status = ?,
+                        explanation = ?,
+                        recommended_action = ?,
+                        mode = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        frame_id,
+                        frame["timestamp"],
+                        frame["timestamp"],
+                        duration_sec,
+                        new_frame_count,
+                        final_sev,
+                        json.dumps(merged_rules),
+                        json.dumps(merged_reasons),
+                        merged_why,
+                        merged_needs_review,
+                        final_status,
+                        final_exp,
+                        final_act,
+                        mode,
+                        alert_id,
+                    ),
+                )
+            else:
+                # Start a brand new incident
+                merged_rules = list(decision["rules_triggered"])
+                if explanation is None or recommended_action is None:
+                    if mode == "demo":
+                        demo_exp, demo_act = scenarios.get_demo_explanation(merged_rules)
+                        final_exp = demo_exp if explanation is None else explanation
+                        final_act = demo_act if recommended_action is None else recommended_action
+                    else:
+                        final_exp = explanation or ""
+                        final_act = recommended_action or ""
+                else:
+                    final_exp = explanation
+                    final_act = recommended_action
+
+                alert_cur = conn.execute(
+                    """
+                    INSERT INTO alerts (
+                        frame_id, scenario, incident_key, timestamp,
+                        first_seen, last_seen, duration_seconds, frame_count,
+                        location, severity, rules_json, reasons_json,
+                        why_fired, needs_review, status,
+                        explanation, recommended_action, mode
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, 0, 1, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?)
+                    """,
+                    (
+                        frame_id,
+                        scenario,
+                        incident_key,
+                        frame["timestamp"],
+                        frame["timestamp"],
+                        frame["timestamp"],
+                        frame["location"],
+                        decision["severity"],
+                        json.dumps(merged_rules),
+                        json.dumps(decision["reasons"]),
+                        decision["why_fired"],
+                        int(decision["needs_review"]),
+                        final_exp,
+                        final_act,
+                        mode,
+                    ),
+                )
+                alert_id = alert_cur.lastrowid
 
     return {
         "frame_id": frame_id,
         "alert_id": alert_id,
+        "incident_updated": incident_updated,
+        "severity_escalated": severity_escalated,
         "decision": decision,
     }
+
+
+def update_incident_explanation(
+    alert_id: int,
+    explanation: str,
+    recommended_action: str,
+    mode: str,
+    db_path: Path | str = config.DB_PATH,
+) -> bool:
+    """Update an incident's explanation, recommended action, and source mode."""
+    with get_connection(db_path) as conn:
+        cur = conn.execute(
+            """
+            UPDATE alerts
+            SET explanation = ?, recommended_action = ?, mode = ?
+            WHERE id = ?
+            """,
+            (explanation, recommended_action, mode, alert_id),
+        )
+        return cur.rowcount > 0
+
+
+def get_incident_by_id(
+    alert_id: int,
+    db_path: Path | str = config.DB_PATH,
+) -> dict | None:
+    with get_connection(db_path) as conn:
+        row = conn.execute("SELECT * FROM alerts WHERE id = ?", (alert_id,)).fetchone()
+    return _row_to_alert(row) if row else None
 
 
 def rebuild_from_scenario(
@@ -215,16 +421,14 @@ def rebuild_from_scenario(
     """Drop/recreate SQLite tables and load one scenario from scratch."""
     init_db(db_path, rebuild=True)
     frames = scenarios.get_scenario_frames(scenario_name)
-    alerts_raised = 0
     for frame in frames:
         frame["mode"] = mode
-        result = ingest_frame(frame, scenario=scenario_name, db_path=db_path)
-        if result["alert_id"] is not None:
-            alerts_raised += 1
+        ingest_frame(frame, scenario=scenario_name, db_path=db_path)
+    incidents_count = len(get_alerts(db_path=db_path, scenario=scenario_name))
     return {
         "scenario": scenario_name,
         "frames_loaded": len(frames),
-        "alerts_raised": alerts_raised,
+        "alerts_raised": incidents_count,
     }
 
 
@@ -235,19 +439,16 @@ def rebuild_all_scenarios(
     """Drop/recreate SQLite tables and load all 3 sample scenarios cleanly."""
     init_db(db_path, rebuild=True)
     total_frames = 0
-    total_alerts = 0
     for scenario_name in scenarios.SCENARIOS:
         frames = scenarios.get_scenario_frames(scenario_name)
         for frame in frames:
             frame["mode"] = mode
-            result = ingest_frame(frame, scenario=scenario_name, db_path=db_path)
+            ingest_frame(frame, scenario=scenario_name, db_path=db_path)
             total_frames += 1
-            if result["alert_id"] is not None:
-                total_alerts += 1
     return {
         "scenarios": list(scenarios.SCENARIOS.keys()),
         "frames_loaded": total_frames,
-        "alerts_raised": total_alerts,
+        "alerts_raised": len(get_alerts(db_path=db_path)),
     }
 
 
@@ -316,7 +517,7 @@ def get_alerts(
     where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     with get_connection(db_path) as conn:
         rows = conn.execute(
-            f"SELECT * FROM alerts {where} ORDER BY timestamp ASC, id ASC",
+            f"SELECT * FROM alerts {where} ORDER BY last_seen DESC, id DESC",
             params,
         ).fetchall()
     return [_row_to_alert(r) for r in rows]
@@ -327,7 +528,7 @@ def update_alert_status(
     new_status: str,
     db_path: Path | str = config.DB_PATH,
 ) -> bool:
-    """Update an alert's status to open, confirmed, or dismissed."""
+    """Update an incident's status to open, confirmed, or dismissed."""
     if new_status not in config.ALERT_STATUSES:
         raise ValueError(
             f"Invalid status '{new_status}'. Expected one of {config.ALERT_STATUSES}."
@@ -361,10 +562,7 @@ def search_frames(
     scenario: str | None = None,
     db_path: Path | str = config.DB_PATH,
 ) -> list[dict]:
-    """Search indexed frames by text/object, object_type, location, and time range.
-
-    Supports both full timestamps ('2026-12-22 08:00:00') and time-of-day ('08:00').
-    """
+    """Search indexed frames by text/object, object_type, location, and time range."""
     clauses = []
     params: list = []
 
@@ -428,7 +626,7 @@ def search_alerts(
     scenario: str | None = None,
     db_path: Path | str = config.DB_PATH,
 ) -> list[dict]:
-    """Search stored alerts by keyword, severity, status, or scenario."""
+    """Search stored incidents by keyword, severity, status, or scenario."""
     clauses = []
     params: list = []
 
@@ -440,9 +638,9 @@ def search_alerts(
         like = f"%{query.strip().lower()}%"
         clauses.append(
             "(LOWER(why_fired) LIKE ? OR LOWER(location) LIKE ? "
-            "OR LOWER(explanation) LIKE ?)"
+            "OR LOWER(explanation) LIKE ? OR LOWER(incident_key) LIKE ?)"
         )
-        params.extend([like, like, like])
+        params.extend([like, like, like, like])
 
     if severity and severity.strip().upper() not in ("", "ALL"):
         clauses.append("UPPER(severity) = ?")
@@ -455,7 +653,7 @@ def search_alerts(
     where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     with get_connection(db_path) as conn:
         rows = conn.execute(
-            f"SELECT * FROM alerts {where} ORDER BY timestamp ASC, id ASC",
+            f"SELECT * FROM alerts {where} ORDER BY last_seen DESC, id DESC",
             params,
         ).fetchall()
     return [_row_to_alert(r) for r in rows]

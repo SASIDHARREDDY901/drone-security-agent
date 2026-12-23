@@ -193,21 +193,25 @@ def test_loitering_night_high(tmp_path: Path):
 
 
 def test_combined_rules_single_alert_higher_severity_both_reasons(tmp_path: Path):
-    """When two rules match the same event, raise ONE alert with max severity and both reasons."""
+    """When two rules match the same event, raise ONE incident with max severity and both reasons."""
     db_path = tmp_path / "test.db"
     db.rebuild_from_scenario("night_intruder", db_path=db_path)
 
-    # Frame 2 (2026-12-23 00:01:30): same intruder at main_gate for 3m 30s at night
-    alerts = db.get_alerts(db_path=db_path)
-    merged = [a for a in alerts if a["timestamp"] == "2026-12-23 00:01:30"]
-    assert len(merged) == 1
-    alert = merged[0]
-    assert alert["severity"] == "HIGH"
-    assert "night_gate_person" in alert["rules_triggered"]
-    assert "loitering" in alert["rules_triggered"]
-    assert len(alert["reasons"]) == 2
-    assert "main_gate" in alert["why_fired"]
-    assert "Loitering" in alert["why_fired"]
+    # The night intruder at main_gate across 5 continuous frames is grouped into ONE HIGH incident
+    incidents = db.get_alerts(db_path=db_path)
+    gate_incidents = [a for a in incidents if a["location"] == "main_gate"]
+    assert len(gate_incidents) == 1
+    incident = gate_incidents[0]
+    assert incident["severity"] == "HIGH"
+    assert incident["first_seen"] == "2026-12-22 23:58:00"
+    assert incident["last_seen"] == "2026-12-23 00:01:30"
+    assert incident["duration_seconds"] == 210
+    assert incident["frame_count"] == 5
+    assert "night_gate_person" in incident["rules_triggered"]
+    assert "loitering" in incident["rules_triggered"]
+    assert len(incident["reasons"]) == 2
+    assert "main_gate" in incident["why_fired"]
+    assert "Loitering" in incident["why_fired"]
 
 
 def test_repeat_unknown_vehicle_third_visit_medium(tmp_path: Path):
@@ -400,4 +404,196 @@ def test_person_large_gap_is_not_loitering(tmp_path: Path):
     )
     assert second["decision"]["alert"] is False
     assert db.get_alerts(db_path=db_path) == []
+
+
+def test_night_person_gives_one_high_incident_not_five(tmp_path: Path):
+    """5 continuous night-gate frames must produce ONE HIGH incident with timing & frame_count."""
+    db_path = tmp_path / "test.db"
+    db.rebuild_from_scenario("night_intruder", db_path=db_path)
+
+    gate_incidents = [a for a in db.get_alerts(db_path=db_path) if a["location"] == "main_gate"]
+    assert len(gate_incidents) == 1
+    inc = gate_incidents[0]
+    assert inc["severity"] == "HIGH"
+    assert inc["first_seen"] == "2026-12-22 23:58:00"
+    assert inc["last_seen"] == "2026-12-23 00:01:30"
+    assert inc["duration_seconds"] == 210
+    assert inc["frame_count"] == 5
+
+    # Total incidents in night_intruder: 1 gate HIGH + 1 night van LOW + 1 blurry LOW = 3
+    all_incidents = db.get_alerts(db_path=db_path)
+    assert len(all_incidents) == 3
+
+
+def test_confirmed_or_dismissed_incident_stays_unless_severity_rises(tmp_path: Path):
+    """Confirmed/dismissed incident stays so on same severity, but reopens if severity rises."""
+    db_path = tmp_path / "test.db"
+    db.init_db(db_path=db_path, rebuild=True)
+
+    # Frame 1: low confidence person in back_patio at daytime -> LOW incident
+    r1 = db.ingest_frame(
+        {
+            "timestamp": "2026-12-22 14:00:00",
+            "location": "back_patio",
+            "altitude_m": 10.0,
+            "raw_text": "blurry person on back patio",
+            "object_type": "person",
+            "object_id": "person_status_test",
+            "description": "person in grey coat",
+            "plate": None,
+            "confidence": 0.45,
+        },
+        scenario="status_test",
+        db_path=db_path,
+    )
+    inc_id = r1["alert_id"]
+    assert inc_id is not None
+    assert db.get_alerts(db_path=db_path)[0]["severity"] == "LOW"
+
+    # Operator confirms it
+    assert db.update_alert_status(inc_id, "confirmed", db_path=db_path) is True
+
+    # Frame 2 (45s later): still LOW -> stays confirmed, frame_count increments to 2
+    r2 = db.ingest_frame(
+        {
+            "timestamp": "2026-12-22 14:00:45",
+            "location": "back_patio",
+            "altitude_m": 10.0,
+            "raw_text": "blurry person still on back patio",
+            "object_type": "person",
+            "object_id": "person_status_test",
+            "description": "person in grey coat",
+            "plate": None,
+            "confidence": 0.45,
+        },
+        scenario="status_test",
+        db_path=db_path,
+    )
+    assert r2["alert_id"] == inc_id
+    inc = db.get_alerts(db_path=db_path)[0]
+    assert inc["status"] == "confirmed"
+    assert inc["severity"] == "LOW"
+    assert inc["frame_count"] == 2
+
+    # Frame 3 (90s) -> still LOW, dismissed test
+    assert db.update_alert_status(inc_id, "dismissed", db_path=db_path) is True
+    db.ingest_frame(
+        {
+            "timestamp": "2026-12-22 14:01:30",
+            "location": "back_patio",
+            "altitude_m": 10.0,
+            "raw_text": "blurry person on back patio at 90s",
+            "object_type": "person",
+            "object_id": "person_status_test",
+            "description": "person in grey coat",
+            "plate": None,
+            "confidence": 0.45,
+        },
+        scenario="status_test",
+        db_path=db_path,
+    )
+    assert db.get_alerts(db_path=db_path)[0]["status"] == "dismissed"
+
+    # Frame 4 (135s > 120s): loitering triggers MEDIUM > LOW -> severity rises -> reopens!
+    r4 = db.ingest_frame(
+        {
+            "timestamp": "2026-12-22 14:02:15",
+            "location": "back_patio",
+            "altitude_m": 10.0,
+            "raw_text": "blurry person still on back patio past 2 min",
+            "object_type": "person",
+            "object_id": "person_status_test",
+            "description": "person in grey coat",
+            "plate": None,
+            "confidence": 0.45,
+        },
+        scenario="status_test",
+        db_path=db_path,
+    )
+    assert r4["alert_id"] == inc_id
+    escalated = db.get_alerts(db_path=db_path)[0]
+    assert escalated["severity"] == "MEDIUM"
+    assert escalated["status"] == "open"
+    assert escalated["frame_count"] == 4
+    assert "low_confidence_review" in escalated["rules_triggered"]
+    assert "loitering" in escalated["rules_triggered"]
+
+
+def test_multi_rule_explanation_and_action_cover_all_rules():
+    """Demo explanation & recommended action must cover EVERY triggered rule."""
+    import scenarios
+
+    exp, action = scenarios.get_demo_explanation(["night_gate_person", "loitering"])
+    assert "22:00-05:00" in exp or "quiet night hours" in exp.lower()
+    assert "2 minutes" in exp.lower()
+    assert "gate" in action.lower()
+    assert "monitoring" in action.lower() or "verify" in action.lower()
+
+
+def test_app_has_no_phase3_text():
+    """UI screen must not display 'Phase 3' wording."""
+    app_src = Path("app.py").read_text(encoding="utf-8")
+    assert "phase 3" not in app_src.lower()
+
+
+def test_langgraph_pipeline_and_grounded_chat_no_data(tmp_path: Path):
+    """LangGraph flow runs perceive->remember->decide->act and chat says when no data matches."""
+    import agent
+    import memory
+
+    db_path = tmp_path / "agent.db"
+    db.rebuild_from_scenario("normal_day", db_path=db_path)
+    memory.rebuild_memory(db.get_frames(db_path=db_path), mode="demo", api_key=None)
+
+    res = agent.run_frame_pipeline(
+        raw_frame={
+            "timestamp": "2026-12-23 00:10:00",
+            "location": "main_gate",
+            "altitude_m": 9.0,
+            "raw_text": "person standing at main gate after midnight",
+            "object_type": "person",
+            "object_id": "person_graph_01",
+            "description": "person in black hoodie",
+            "plate": None,
+            "confidence": 0.92,
+        },
+        scenario="normal_day",
+        db_path=db_path,
+        use_live=False,
+    )
+    assert res["decision"]["alert"] is True
+    assert res["decision"]["severity"] == "HIGH"
+    assert res["alert_id"] is not None
+    assert res["llm_source"] == "demo"
+
+    # Question matching stored data returns factual match
+    hit = agent.ask_stored_events(
+        question="Was there a Ford F150?",
+        scenario="normal_day",
+        db_path=db_path,
+        use_live=False,
+    )
+    assert "Ford F150" in hit["answer"]
+    assert any("Ford F150" in f["raw_text"] for f in hit["matched_frames"])
+
+    exact_f150 = agent.ask_stored_events(
+        question="Was there an F150?",
+        scenario="normal_day",
+        db_path=db_path,
+        use_live=False,
+    )
+    assert len(exact_f150["matched_frames"]) == 1
+
+    # Question with NO matching stored data explicitly says so
+    miss = agent.ask_stored_events(
+        question="Was there a red helicopter on the roof?",
+        scenario="normal_day",
+        db_path=db_path,
+        use_live=False,
+    )
+    assert "don't have any stored events" in miss["answer"].lower()
+    assert miss["matched_frames"] == []
+    assert miss["matched_incidents"] == []
+
+
 

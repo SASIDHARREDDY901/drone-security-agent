@@ -1,8 +1,20 @@
 # Drone Security Analyst Agent (Prototype)
 
-A simple, deterministic-first security analyst agent for a docked property drone.
-Rules run in Python code (`rules.py`) — the LLM only explains alerts and answers
-questions grounded in stored events.
+A deterministic-first security analyst agent for a docked property drone.
+Rules run in Python code (`rules.py`) — Gemini only describes images, explains
+incidents, summarizes events, and answers questions grounded in stored records.
+
+## Flow
+
+`perceive -> remember -> decide -> act` (built with LangGraph)
+
+- **SQLite (`db.py`):** stores frames, event logs, and grouped incidents
+- **Chroma (`memory.py`):** separate `drone_frames_live` (Gemini embeddings) and
+  `drone_frames_demo` (lightweight local fallback) collections
+- **Rules (`rules.py`):** deterministic night gate, continuous loitering, repeat
+  unknown vehicle visits, known delivery van allowlist, low confidence review
+- **LLM (`llm.py`):** `gemini-3.8-flash` via `google-genai` with clearly labeled
+  Demo fallback if no key is set or an API call fails
 
 ## Quick Start (Local, Python 3.12)
 
@@ -13,24 +25,11 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\streamlit.exe run app.py
 ```
 
-The app starts in **DEMO MODE** using saved explanations and summaries (no API key
-required). Alert rules always execute live in Python.
+To enable Live Gemini mode locally, copy `.streamlit/secrets.toml.example` to
+`.streamlit/secrets.toml` and set `GEMINI_API_KEY`.
 
 ## Deploy on Streamlit Community Cloud
 
-1. Push this repo to GitHub (make sure `.streamlit/secrets.toml` is ignored).
-2. Go to [share.streamlit.io](https://share.streamlit.io/) and create a new app.
-3. Select this repo, branch, and main file: `app.py`.
-4. Python version is pinned to `3.12` via `.python-version`.
-5. (Optional for Phase 3 Live mode) In **App Settings -> Secrets**, add:
-   ```toml
-   GEMINI_API_KEY = "your-real-key"
-   ```
-6. Click **Deploy**.
-
-## Current Build Status
-
-- **Phase 1 (done):** `config.py`, `scenarios.py`, `rules.py`, `db.py`, `tests/test_pipeline.py` (14 passing tests).
-- **Phase 2 (done):** Simple Streamlit dashboard (`app.py`) + deploy config files.
-- **Phase 3 (next):** Chroma memory, Gemini (`gemini-3.8-flash`) Vision + explanations, LangGraph pipeline, grounded chat.
-- **Phase 4 (planned):** Polish & edge-case checks.
+1. Push this repo to GitHub (`.streamlit/secrets.toml` is ignored by `.gitignore`).
+2. Deploy `app.py` on [share.streamlit.io](https://share.streamlit.io/) with Python `3.12`.
+3. Under **Settings -> Secrets**, add `GEMINI_API_KEY = "your-real-key"`.
