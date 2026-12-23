@@ -349,15 +349,21 @@ def answer_chat_question(
             "fallback_reason": None,
         }
 
-    lines = ["[DEMO] Based on stored events:"]
-    for inc in matched_incidents[:4]:
-        lines.append(
-            f"- Incident #{inc['id']} ({inc['severity']}, {inc['status']}): "
-            f"{inc['location']} from {inc['first_seen']} to {inc['last_seen']} "
-            f"({inc['frame_count']} frames). Rules: {', '.join(inc['rules_triggered'])}."
-        )
-    for f in matched_frames[:5]:
-        lines.append(f"- Frame {f['timestamp']} @ {f['location']}: {f['raw_text']}")
+    lines = ["Based on stored events:"]
+    if matched_incidents:
+        lines.append(f"Incidents ({len(matched_incidents)}):")
+        for inc in matched_incidents[:8]:
+            lines.append(
+                f"- Incident #{inc['id']} ({inc['severity']}, {inc['status']}): "
+                f"{inc['location']} from {inc['first_seen']} to {inc['last_seen']} "
+                f"({inc['frame_count']} frames). Rules: {', '.join(inc['rules_triggered'])}."
+            )
+    if matched_frames:
+        lines.append(f"Frames ({len(matched_frames)}):")
+        for f in matched_frames[:15]:
+            lines.append(
+                f"- {f['timestamp']} @ {f['location']} [{f['object_type']}]: {f['raw_text']}"
+            )
     demo_answer = "\n".join(lines)
 
     key = (api_key or get_api_key()) if use_live else None

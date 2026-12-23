@@ -55,7 +55,7 @@ def init_db(db_path: Path | str = config.DB_PATH, rebuild: bool = False) -> None
                 timestamp TEXT NOT NULL,
                 level TEXT NOT NULL,
                 message TEXT NOT NULL,
-                mode TEXT NOT NULL DEFAULT 'demo',
+                mode TEXT NOT NULL DEFAULT 'rules',
                 FOREIGN KEY (frame_id) REFERENCES frames(id) ON DELETE CASCADE
             );
 
@@ -84,6 +84,8 @@ def init_db(db_path: Path | str = config.DB_PATH, rebuild: bool = False) -> None
             );
             """
         )
+        # Ensure rule-generated event log rows always show mode='rules', even on legacy DBs
+        conn.execute("UPDATE event_logs SET mode = 'rules' WHERE mode != 'rules'")
 
 
 def _build_incident_key(frame: dict) -> str:

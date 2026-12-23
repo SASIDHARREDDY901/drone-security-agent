@@ -242,11 +242,106 @@ def run_image_pipeline(
 
 _STOPWORDS = {
     "what", "when", "where", "who", "was", "were", "did", "does", "there",
-    "any", "the", "a", "an", "at", "in", "on", "to", "for", "of", "is", "are",
-    "seen", "show", "me", "tell", "about", "all", "have", "has", "had", "that",
-    "this", "with", "from", "been", "by", "it", "my", "our", "last", "today",
-    "tonight", "night", "day", "please", "find", "list", "check", "happened",
+    "any", "anything", "the", "a", "an", "at", "in", "on", "to", "for", "of",
+    "is", "are", "seen", "show", "me", "tell", "about", "all", "have", "has",
+    "had", "that", "this", "with", "from", "been", "by", "it", "my", "our",
+    "last", "today", "tonight", "night", "day", "please", "find", "list",
+    "check", "happened", "objects", "object", "items", "things", "events",
+    "event", "frames", "frame", "how", "many", "which", "morning", "afternoon",
+    "evening", "midnight", "around", "near", "between", "and",
 }
+
+_GENERAL_PHRASES = (
+    "what objects",
+    "which objects",
+    "what was seen",
+    "what were seen",
+    "what did you see",
+    "what happened",
+    "summarise",
+    "summarize",
+    "summary",
+    "overview",
+    "everything",
+    "all events",
+    "all frames",
+    "list events",
+    "list frames",
+    "how many",
+    "any activity",
+)
+
+_SYNONYM_GROUPS = (
+    ("truck", "trucks", "f150", "f-150", "pickup"),
+)
+
+_LOCATION_ALIASES = (
+    ("main gate", "main_gate"),
+    ("main_gate", "main_gate"),
+    ("gate", "main_gate"),
+    ("back patio", "back_patio"),
+    ("back_patio", "back_patio"),
+    ("patio", "back_patio"),
+    ("side yard", "side_yard"),
+    ("side_yard", "side_yard"),
+    ("driveway", "driveway"),
+)
+
+
+def _expand_synonyms(token: str) -> list[str]:
+    t = token.lower()
+    for group in _SYNONYM_GROUPS:
+        if t in group:
+            return list(group)
+    return [t]
+
+
+def _extract_time_window(q_low: str) -> tuple[str | None, str | None, bool]:
+    """Return (start_hhmm, end_hhmm, is_night_filter) parsed from plain question text."""
+    hhmm_matches = re.findall(r"\b(\d{1,2}:\d{2})\b", q_low)
+    if len(hhmm_matches) >= 2:
+        return hhmm_matches[0].zfill(5), hhmm_matches[1].zfill(5), False
+    if len(hhmm_matches) == 1:
+        t = hhmm_matches[0].zfill(5)
+        return t, t, False
+    if "midnight" in q_low:
+        return "23:50", "00:30", True
+    if "morning" in q_low:
+        return "05:00", "12:00", False
+    if "afternoon" in q_low:
+        return "12:00", "17:00", False
+    if "evening" in q_low:
+        return "17:00", "22:00", False
+    if "night" in q_low:
+        return "22:00", "05:00", True
+    return None, None, False
+
+
+def _filter_frames_by_time(
+    frames: list[dict],
+    start_hhmm: str | None,
+    end_hhmm: str | None,
+    night_filter: bool,
+) -> list[dict]:
+    if not start_hhmm and not end_hhmm and not night_filter:
+        return frames
+    out = []
+    for f in frames:
+        ts = f["timestamp"]
+        t_part = ts[11:16]  # HH:MM
+        if night_filter:
+            if start_hhmm == "23:50" and end_hhmm == "00:30":
+                if t_part >= "23:50" or t_part <= "00:30":
+                    out.append(f)
+            elif rules.is_night_time(ts):
+                out.append(f)
+        else:
+            if start_hhmm and t_part < start_hhmm:
+                continue
+            if end_hhmm and t_part > end_hhmm:
+                continue
+            out.append(f)
+    return out
 
 
 def ask_stored_events(
@@ -262,50 +357,112 @@ def ask_stored_events(
         return {
             "answer": "Please ask a question about stored drone events.",
             "source": "grounded_search",
+            "model_used": "sqlite_search",
             "fallback_reason": None,
             "matched_frames": [],
             "matched_incidents": [],
         }
 
-    # Extract meaningful keywords to query SQLite search functions cleanly
-    tokens = [
-        t for t in re.findall(r"[a-zA-Z0-9-]+", q_clean.lower())
-        if len(t) >= 3 and t not in _STOPWORDS
-    ]
-
-    # Severity / alert shortcut words
     q_low = q_clean.lower()
+    all_frames = db.get_frames(db_path=db_path, scenario=scenario)
+    all_incidents = db.get_alerts(db_path=db_path, scenario=scenario)
+
     matched_frames_map: dict[int, dict] = {}
     matched_incidents_map: dict[int, dict] = {}
 
-    if any(w in q_low for w in ("alert", "incident", "high", "medium", "low", "loiter", "intruder")):
-        sev = None
-        if "high" in q_low:
-            sev = "HIGH"
-        elif "medium" in q_low:
-            sev = "MEDIUM"
-        elif "low" in q_low:
-            sev = "LOW"
-        for inc in db.search_alerts(severity=sev, scenario=scenario, db_path=db_path):
-            matched_incidents_map[inc["id"]] = inc
+    # Detect optional location & time filters
+    loc_filter = None
+    for phrase, zone in _LOCATION_ALIASES:
+        if re.search(rf"\b{re.escape(phrase)}\b", q_low):
+            loc_filter = zone
+            break
 
-    if any(w in q_low for w in ("everything", "summary", "overview", "all events")):
-        for f in db.get_frames(db_path=db_path, scenario=scenario):
-            matched_frames_map[f["id"]] = f
-        for inc in db.get_alerts(db_path=db_path, scenario=scenario):
-            matched_incidents_map[inc["id"]] = inc
+    start_hhmm, end_hhmm, night_filter = _extract_time_window(q_low)
+    has_time_filter = bool(start_hhmm or end_hhmm or night_filter)
 
-    for tok in tokens:
-        for f in db.search_frames(query=tok, scenario=scenario, db_path=db_path):
-            matched_frames_map[f["id"]] = f
-        for f in db.search_frames(location=tok, scenario=scenario, db_path=db_path):
-            matched_frames_map[f["id"]] = f
-        for inc in db.search_alerts(query=tok, scenario=scenario, db_path=db_path):
-            matched_incidents_map[inc["id"]] = inc
+    # Detect object_type keywords
+    type_filter = None
+    if re.search(r"\b(vehicles?|cars?)\b", q_low):
+        type_filter = "vehicle"
+    elif re.search(r"\b(people|persons?|someone)\b", q_low):
+        type_filter = "person"
 
-    # Also query Chroma only if we actually found candidate keywords (avoid returning random hits)
+    # 1. General questions (use ALL frames of the current scenario)
+    is_general = any(phrase in q_low for phrase in _GENERAL_PHRASES)
+    if is_general:
+        selected_frames = list(all_frames)
+        if type_filter:
+            selected_frames = [f for f in selected_frames if f["object_type"] == type_filter]
+        if loc_filter:
+            selected_frames = [f for f in selected_frames if f["location"] == loc_filter]
+        if has_time_filter:
+            selected_frames = _filter_frames_by_time(
+                selected_frames, start_hhmm, end_hhmm, night_filter
+            )
+        for f in selected_frames:
+            matched_frames_map[f["id"]] = f
+        for inc in all_incidents:
+            if loc_filter and inc["location"] != loc_filter:
+                continue
+            matched_incidents_map[inc["id"]] = inc
+    else:
+        # 2. Specific questions: alert/severity keywords, object synonyms, location, time
+        if any(w in q_low for w in ("alert", "incident", "high", "medium", "low", "loiter", "intruder")):
+            sev = None
+            if "high" in q_low:
+                sev = "HIGH"
+            elif "medium" in q_low:
+                sev = "MEDIUM"
+            elif "low" in q_low:
+                sev = "LOW"
+            for inc in db.search_alerts(severity=sev, scenario=scenario, db_path=db_path):
+                matched_incidents_map[inc["id"]] = inc
+
+        # Remove matched location words so they don't act as stray object keywords
+        loc_words = set()
+        if loc_filter:
+            loc_words.update(loc_filter.split("_"))
+            loc_words.update({"gate", "patio", "yard"})
+
+        raw_tokens = [
+            t for t in re.findall(r"[a-zA-Z0-9-]+", q_low)
+            if len(t) >= 3 and t not in _STOPWORDS and t not in loc_words
+        ]
+        # Exclude pure time tokens already handled by time filter
+        obj_tokens = [
+            t for t in raw_tokens
+            if not re.fullmatch(r"\d{1,2}:\d{2}", t)
+            and t not in {"vehicle", "vehicles", "car", "cars", "person", "persons", "people", "someone"}
+        ]
+
+        if obj_tokens:
+            for tok in obj_tokens:
+                for term in _expand_synonyms(tok):
+                    for f in db.search_frames(query=term, scenario=scenario, db_path=db_path):
+                        matched_frames_map[f["id"]] = f
+                    for inc in db.search_alerts(query=term, scenario=scenario, db_path=db_path):
+                        matched_incidents_map[inc["id"]] = inc
+        elif type_filter or loc_filter or has_time_filter:
+            candidates = list(all_frames)
+            if type_filter:
+                candidates = [f for f in candidates if f["object_type"] == type_filter]
+            for f in candidates:
+                matched_frames_map[f["id"]] = f
+
+        # Apply explicit location and time filters to matched frames
+        if matched_frames_map and loc_filter:
+            matched_frames_map = {
+                fid: f for fid, f in matched_frames_map.items() if f["location"] == loc_filter
+            }
+        if matched_frames_map and has_time_filter:
+            kept = _filter_frames_by_time(
+                list(matched_frames_map.values()), start_hhmm, end_hhmm, night_filter
+            )
+            matched_frames_map = {f["id"]: f for f in kept}
+
+    # Query Chroma memory only when relevant SQLite records were found
     mem_hits = []
-    if tokens and (matched_frames_map or matched_incidents_map):
+    if matched_frames_map or matched_incidents_map:
         mem_mode = "live" if (use_live and (api_key or llm.get_api_key())) else "demo"
         mem_hits = memory.search_memory(
             query=q_clean,

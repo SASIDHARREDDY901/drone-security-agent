@@ -743,6 +743,177 @@ def test_unlisted_fedex_van_labeled_unverified(tmp_path: Path):
     assert decision["is_unverified_van"] is True
 
 
+def test_chat_general_questions_return_all_scenario_frames(tmp_path: Path):
+    """General questions (what objects, what happened, summarise, how many) use ALL frames."""
+    import agent
+
+    db_path = tmp_path / "chat_general.db"
+    db.rebuild_from_scenario("normal_day", db_path=db_path)
+    total_frames = len(db.get_frames(db_path=db_path, scenario="normal_day"))
+    assert total_frames == 4
+
+    for q in (
+        "What objects were seen?",
+        "What happened?",
+        "Summarise the events",
+        "How many vehicles were seen?",
+        "How many people were seen?",
+    ):
+        res = agent.ask_stored_events(
+            question=q,
+            scenario="normal_day",
+            db_path=db_path,
+            use_live=False,
+        )
+        assert len(res["matched_frames"]) >= 1, f"Expected matches for '{q}', got 0"
+        if "vehicles" in q.lower():
+            assert all(f["object_type"] == "vehicle" for f in res["matched_frames"])
+            assert len(res["matched_frames"]) == 3
+        elif "people" in q.lower():
+            assert all(f["object_type"] == "person" for f in res["matched_frames"])
+            assert len(res["matched_frames"]) == 1
+        else:
+            assert len(res["matched_frames"]) == total_frames
+
+
+def test_chat_truck_matches_f150_and_pickup_and_missing_dog_says_no_record(tmp_path: Path):
+    """'truck' matches F150 / F-150 / pickup even without the word 'truck'; 'dog' says no record."""
+    import agent
+
+    db_path = tmp_path / "chat_truck.db"
+    db.init_db(db_path=db_path, rebuild=True)
+
+    # Frame with 'Ford F-150' and NO word 'truck'
+    db.ingest_frame(
+        {
+            "timestamp": "2026-12-22 09:00:00",
+            "location": "main_gate",
+            "altitude_m": 11.0,
+            "raw_text": "blue Ford F-150 at main gate",
+            "object_type": "vehicle",
+            "object_id": "veh_f150",
+            "description": "blue Ford F-150",
+            "plate": None,
+            "confidence": 0.95,
+        },
+        scenario="syn_test",
+        db_path=db_path,
+    )
+    # Frame with 'pickup' and NO word 'truck'
+    db.ingest_frame(
+        {
+            "timestamp": "2026-12-22 14:30:00",
+            "location": "driveway",
+            "altitude_m": 10.0,
+            "raw_text": "red pickup at driveway",
+            "object_type": "vehicle",
+            "object_id": "veh_pickup",
+            "description": "red pickup",
+            "plate": None,
+            "confidence": 0.92,
+        },
+        scenario="syn_test",
+        db_path=db_path,
+    )
+
+    truck_res = agent.ask_stored_events(
+        question="Was there a truck?",
+        scenario="syn_test",
+        db_path=db_path,
+        use_live=False,
+    )
+    assert len(truck_res["matched_frames"]) == 2
+
+    # Specific location + time question
+    loc_res = agent.ask_stored_events(
+        question="Anything at driveway in the afternoon?",
+        scenario="syn_test",
+        db_path=db_path,
+        use_live=False,
+    )
+    assert len(loc_res["matched_frames"]) == 1
+    assert loc_res["matched_frames"][0]["location"] == "driveway"
+
+    # Nothing matches 'dog'
+    dog_res = agent.ask_stored_events(
+        question="Was there a dog?",
+        scenario="syn_test",
+        db_path=db_path,
+        use_live=False,
+    )
+    assert dog_res["matched_frames"] == []
+    assert dog_res["matched_incidents"] == []
+    assert "no" in dog_res["answer"].lower() or "don't have" in dog_res["answer"].lower()
+
+
+def test_chat_live_words_from_retrieved_records_with_plain_fallback(tmp_path: Path, monkeypatch):
+    """Chat uses live model on retrieved records only, and falls back to a plain list if live fails."""
+    import agent
+    import llm
+
+    db_path = tmp_path / "chat_live.db"
+    db.rebuild_from_scenario("normal_day", db_path=db_path)
+
+    captured = {}
+
+    class _FakeResp:
+        text = "Three vehicles (blue Ford F150, known delivery van, silver sedan) and one person were seen."
+
+    class _FakeModels:
+        def generate_content(self, model, contents):
+            captured["prompt"] = contents
+            return _FakeResp()
+
+    class _FakeClient:
+        models = _FakeModels()
+
+    monkeypatch.setattr(llm, "_get_client", lambda key: _FakeClient())
+    live_res = agent.ask_stored_events(
+        question="What objects were seen?",
+        scenario="normal_day",
+        db_path=db_path,
+        use_live=True,
+        api_key="dummy-key",
+    )
+    assert live_res["source"] == "live"
+    assert "Ford F150" in captured["prompt"]
+    assert "silver sedan" in captured["prompt"]
+
+    # If live fails -> plain fallback list of retrieved records
+    monkeypatch.setattr(llm, "_get_client", lambda key: (_ for _ in ()).throw(RuntimeError("503")))
+    fb_res = agent.ask_stored_events(
+        question="What objects were seen?",
+        scenario="normal_day",
+        db_path=db_path,
+        use_live=True,
+        api_key="dummy-key",
+    )
+    assert fb_res["source"] == "demo"
+    assert "Ford F150" in fb_res["answer"]
+    assert "silver sedan" in fb_res["answer"]
+
+
+def test_event_logs_default_mode_is_rules_even_on_legacy_db(tmp_path: Path):
+    """Legacy DB rows labeled 'demo' are normalized to 'rules' on init_db and rebuild."""
+    import sqlite3
+
+    db_path = tmp_path / "legacy.db"
+    db.rebuild_from_scenario("normal_day", db_path=db_path)
+
+    # Simulate an older DB where event_logs.mode had 'demo'
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("UPDATE event_logs SET mode = 'demo'")
+
+    db.init_db(db_path=db_path, rebuild=False)
+    logs = db.get_event_logs(db_path=db_path)
+    assert logs and all(log["mode"] == "rules" for log in logs)
+
+    db.rebuild_from_scenario("repeat_unknown_vehicle", db_path=db_path)
+    rebuilt_logs = db.get_event_logs(db_path=db_path)
+    assert rebuilt_logs and all(log["mode"] == "rules" for log in rebuilt_logs)
+
+
+
 
 def test_langgraph_pipeline_and_grounded_chat_no_data(tmp_path: Path):
     """LangGraph flow runs perceive->remember->decide->act and chat says when no data matches."""
