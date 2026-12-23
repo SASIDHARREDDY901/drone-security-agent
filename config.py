@@ -8,7 +8,11 @@ DB_PATH = BASE_DIR / "drone_security.db"
 
 # LLM & Embedding configuration (API key lives in Streamlit secrets or env var)
 GEMINI_MODEL = "gemini-3.8-flash"
-GEMINI_FALLBACK_MODELS = ["gemini-3.5-flash", "gemini-2.5-flash"]
+GEMINI_FALLBACK_MODELS = [
+    "gemini-3.5-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+]
 GEMINI_EMBEDDING_MODEL = "gemini-embedding-001"
 
 # Separate Chroma collections for Live (Gemini embeddings) and Demo (local fallback)
