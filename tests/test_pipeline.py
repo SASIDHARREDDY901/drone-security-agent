@@ -1,0 +1,403 @@
+"""Pytest suite for Phase 1: data, SQLite database, deterministic rules, and search."""
+
+from pathlib import Path
+
+import db
+import rules
+
+
+def test_truck_logged_correctly(tmp_path: Path):
+    """Blue Ford F150 in normal_day is logged with telemetry and raises no alert."""
+    db_path = tmp_path / "test.db"
+    db.rebuild_from_scenario("normal_day", db_path=db_path)
+
+    matches = db.search_frames(query="Ford F150", db_path=db_path)
+    assert len(matches) == 1
+    truck = matches[0]
+    assert truck["raw_text"] == "blue Ford F150 at main gate"
+    assert truck["location"] == "main_gate"
+    assert truck["altitude_m"] == 12.5
+    assert truck["object_type"] == "vehicle"
+    assert truck["timestamp"] == "2026-12-22 08:10:00"
+
+    # Single daytime truck sighting should not raise an alert
+    alerts = db.get_alerts(db_path=db_path)
+    assert alerts == []
+
+
+def test_midnight_alert_raised(tmp_path: Path):
+    """Person at main gate between 22:00 and 05:00 raises a HIGH alert."""
+    db_path = tmp_path / "test.db"
+    db.init_db(db_path=db_path, rebuild=True)
+
+    result = db.ingest_frame(
+        {
+            "timestamp": "2026-12-23 00:15:00",
+            "location": "main_gate",
+            "altitude_m": 9.0,
+            "raw_text": "person at main gate at midnight",
+            "object_type": "person",
+            "object_id": "person_midnight",
+            "description": "person in black jacket",
+            "plate": None,
+            "confidence": 0.91,
+        },
+        scenario="night_test",
+        db_path=db_path,
+    )
+    assert result["decision"]["alert"] is True
+    assert result["decision"]["severity"] == "HIGH"
+    assert "night_gate_person" in result["decision"]["rules_triggered"]
+
+
+def test_no_false_alert_for_daytime_delivery(tmp_path: Path):
+    """Known delivery van (plate + description match) in daytime is log only."""
+    db_path = tmp_path / "test.db"
+    db.rebuild_from_scenario("normal_day", db_path=db_path)
+
+    vans = db.search_frames(query="DLV-4821", db_path=db_path)
+    assert len(vans) == 1
+    assert vans[0]["is_known_van"] is True
+    assert vans[0]["needs_review"] is False
+    assert db.get_alerts(db_path=db_path) == []
+
+
+def test_known_delivery_van_at_night_flagged_for_review(tmp_path: Path):
+    """Even an allowlisted delivery van at night (22:00-05:00) is flagged for review."""
+    db_path = tmp_path / "test.db"
+    db.init_db(db_path=db_path, rebuild=True)
+
+    result = db.ingest_frame(
+        {
+            "timestamp": "2026-12-23 01:20:00",
+            "location": "driveway",
+            "altitude_m": 9.5,
+            "raw_text": "white Ford Transit delivery van at driveway, plate DLV-4821",
+            "object_type": "vehicle",
+            "object_id": "vehicle_dlv_4821",
+            "description": "white Ford Transit delivery van",
+            "plate": "DLV-4821",
+            "confidence": 0.95,
+        },
+        scenario="night_van",
+        db_path=db_path,
+    )
+    assert result["decision"]["is_known_van"] is True
+    assert result["decision"]["needs_review"] is True
+    assert result["decision"]["alert"] is True
+    assert "known_van_night_review" in result["decision"]["rules_triggered"]
+
+
+def test_brand_name_alone_not_trusted():
+    """A brand name alone without matching allowlisted plate+description is NOT known."""
+    assert rules.is_known_delivery_van("BAD-0001", "FedEx delivery van") is False
+    assert rules.is_known_delivery_van("BAD-0001", "white Ford Transit delivery van") is False
+    assert rules.is_known_delivery_van("DLV-4821", "FedEx van") is False
+    assert rules.is_known_delivery_van("DLV-4821", "white Ford Transit delivery van") is True
+
+
+def test_loitering_daytime_medium(tmp_path: Path):
+    """Same person continuously in one zone for over 2 min during daytime raises MEDIUM."""
+    db_path = tmp_path / "test.db"
+    db.init_db(db_path=db_path, rebuild=True)
+
+    # Continuous sightings (gaps <= 60s)
+    for ts in (
+        "2026-12-22 14:00:00",
+        "2026-12-22 14:00:45",
+        "2026-12-22 14:01:30",
+        "2026-12-22 14:02:00",
+    ):
+        res = db.ingest_frame(
+            {
+                "timestamp": ts,
+                "location": "driveway",
+                "altitude_m": 10.0,
+                "raw_text": f"person in driveway at {ts}",
+                "object_type": "person",
+                "object_id": "person_02",
+                "description": "person in red cap",
+                "plate": None,
+                "confidence": 0.90,
+            },
+            scenario="loiter_day",
+            db_path=db_path,
+        )
+        # Exactly 2 minutes (120s) is NOT over 2 minutes
+        assert res["decision"]["alert"] is False
+
+    # Over 2 minutes continuously -> MEDIUM loitering
+    over_two_min = db.ingest_frame(
+        {
+            "timestamp": "2026-12-22 14:02:30",
+            "location": "driveway",
+            "altitude_m": 10.0,
+            "raw_text": "person still in driveway at 2m 30s",
+            "object_type": "person",
+            "object_id": "person_02",
+            "description": "person in red cap",
+            "plate": None,
+            "confidence": 0.90,
+        },
+        scenario="loiter_day",
+        db_path=db_path,
+    )
+    assert over_two_min["decision"]["alert"] is True
+    assert over_two_min["decision"]["severity"] == "MEDIUM"
+    assert over_two_min["decision"]["rules_triggered"] == ["loitering"]
+
+
+def test_loitering_night_high(tmp_path: Path):
+    """Same person continuously in a non-gate zone for over 2 min at night raises HIGH."""
+    db_path = tmp_path / "test.db"
+    db.init_db(db_path=db_path, rebuild=True)
+
+    for ts in (
+        "2026-12-22 23:10:00",
+        "2026-12-22 23:10:50",
+        "2026-12-22 23:11:40",
+    ):
+        db.ingest_frame(
+            {
+                "timestamp": ts,
+                "location": "back_patio",
+                "altitude_m": 11.0,
+                "raw_text": f"person on back patio at {ts}",
+                "object_type": "person",
+                "object_id": "person_night",
+                "description": "person in dark coat",
+                "plate": None,
+                "confidence": 0.88,
+            },
+            scenario="loiter_night",
+            db_path=db_path,
+        )
+    last = db.ingest_frame(
+        {
+            "timestamp": "2026-12-22 23:12:30",
+            "location": "back_patio",
+            "altitude_m": 11.0,
+            "raw_text": "person still on back patio at 2m 30s",
+            "object_type": "person",
+            "object_id": "person_night",
+            "description": "person in dark coat",
+            "plate": None,
+            "confidence": 0.88,
+        },
+        scenario="loiter_night",
+        db_path=db_path,
+    )
+    assert last["decision"]["alert"] is True
+    assert last["decision"]["severity"] == "HIGH"
+    assert last["decision"]["rules_triggered"] == ["loitering"]
+
+
+def test_combined_rules_single_alert_higher_severity_both_reasons(tmp_path: Path):
+    """When two rules match the same event, raise ONE alert with max severity and both reasons."""
+    db_path = tmp_path / "test.db"
+    db.rebuild_from_scenario("night_intruder", db_path=db_path)
+
+    # Frame 2 (2026-12-23 00:01:30): same intruder at main_gate for 3m 30s at night
+    alerts = db.get_alerts(db_path=db_path)
+    merged = [a for a in alerts if a["timestamp"] == "2026-12-23 00:01:30"]
+    assert len(merged) == 1
+    alert = merged[0]
+    assert alert["severity"] == "HIGH"
+    assert "night_gate_person" in alert["rules_triggered"]
+    assert "loitering" in alert["rules_triggered"]
+    assert len(alert["reasons"]) == 2
+    assert "main_gate" in alert["why_fired"]
+    assert "Loitering" in alert["why_fired"]
+
+
+def test_repeat_unknown_vehicle_third_visit_medium(tmp_path: Path):
+    """Unknown vehicle seen 3 times in a day raises MEDIUM on the 3rd sighting."""
+    db_path = tmp_path / "test.db"
+    db.rebuild_from_scenario("repeat_unknown_vehicle", db_path=db_path)
+
+    veh_alerts = [
+        a for a in db.get_alerts(db_path=db_path)
+        if "repeat_unknown_vehicle" in a["rules_triggered"]
+    ]
+    assert len(veh_alerts) == 1
+    assert veh_alerts[0]["severity"] == "MEDIUM"
+    assert veh_alerts[0]["timestamp"] == "2026-12-22 15:20:00"
+    assert "XYZ-9876" in veh_alerts[0]["why_fired"]
+
+
+def test_low_confidence_marked_needs_review(tmp_path: Path):
+    """Low confidence detection is flagged as needs_review."""
+    db_path = tmp_path / "test.db"
+    db.rebuild_from_scenario("night_intruder", db_path=db_path)
+
+    blurry = db.search_frames(query="blurry", db_path=db_path)
+    assert len(blurry) == 1
+    assert blurry[0]["needs_review"] is True
+
+    alerts = [a for a in db.get_alerts(db_path=db_path) if a["frame_id"] == blurry[0]["id"]]
+    assert len(alerts) == 1
+    assert alerts[0]["needs_review"] is True
+    assert "low_confidence_review" in alerts[0]["rules_triggered"]
+
+
+def test_search_by_object_and_time(tmp_path: Path):
+    """Frame index supports searching by object/text, location, and time range."""
+    db_path = tmp_path / "test.db"
+    db.rebuild_from_scenario("normal_day", db_path=db_path)
+
+    # Search by object text + time-of-day window
+    morning_ford = db.search_frames(
+        query="Ford",
+        start_time="08:00",
+        end_time="09:00",
+        db_path=db_path,
+    )
+    assert len(morning_ford) == 1
+    assert morning_ford[0]["plate"] == "TRK-2040"
+
+    # Search by object type + location
+    driveway_vehicles = db.search_frames(
+        object_type="vehicle",
+        location="driveway",
+        db_path=db_path,
+    )
+    assert len(driveway_vehicles) == 1
+    assert driveway_vehicles[0]["plate"] == "DLV-4821"
+
+    # Full ISO timestamp range with no match
+    empty = db.search_frames(
+        query="Ford",
+        start_time="2026-12-22 18:00:00",
+        end_time="2026-12-22 20:00:00",
+        db_path=db_path,
+    )
+    assert empty == []
+
+
+def test_alert_confirm_dismiss_and_db_rebuild(tmp_path: Path):
+    """Confirm/Dismiss persists until rebuild; rebuild cleanly resets DB."""
+    db_path = tmp_path / "test.db"
+    db.rebuild_from_scenario("night_intruder", db_path=db_path)
+
+    alerts = db.get_alerts(db_path=db_path)
+    assert len(alerts) >= 1
+    target_id = alerts[0]["id"]
+
+    assert db.update_alert_status(target_id, "confirmed", db_path=db_path) is True
+    confirmed = db.get_alerts(status="confirmed", db_path=db_path)
+    assert len(confirmed) == 1
+    assert confirmed[0]["id"] == target_id
+
+    assert db.update_alert_status(target_id, "dismissed", db_path=db_path) is True
+    assert db.get_alerts(status="dismissed", db_path=db_path)[0]["id"] == target_id
+
+    # Rebuilding resets all alerts back to open
+    db.rebuild_from_scenario("night_intruder", db_path=db_path)
+    assert all(a["status"] == "open" for a in db.get_alerts(db_path=db_path))
+
+
+def test_parked_unknown_car_three_frames_is_one_visit(tmp_path: Path):
+    """A parked unknown car seen in 3 frames seconds apart counts as ONE visit, not 3."""
+    db_path = tmp_path / "test.db"
+    db.init_db(db_path=db_path, rebuild=True)
+
+    for ts in ("2026-12-22 11:00:00", "2026-12-22 11:00:05", "2026-12-22 11:00:10"):
+        res = db.ingest_frame(
+            {
+                "timestamp": ts,
+                "location": "main_gate",
+                "altitude_m": 12.0,
+                "raw_text": "green Subaru parked at main gate, plate PRK-1111",
+                "object_type": "vehicle",
+                "object_id": "vehicle_prk1111",
+                "description": "green Subaru",
+                "plate": "PRK-1111",
+                "confidence": 0.93,
+            },
+            scenario="parked_test",
+            db_path=db_path,
+        )
+        assert res["decision"]["alert"] is False
+
+    # Still only 1 visit even after 3 rapid frames
+    assert db.get_alerts(db_path=db_path) == []
+
+    # Returns after a long gap (> 15 min) -> visit 2 (still no alert)
+    visit2 = db.ingest_frame(
+        {
+            "timestamp": "2026-12-22 11:30:00",
+            "location": "main_gate",
+            "altitude_m": 12.0,
+            "raw_text": "green Subaru returned to main gate, plate PRK-1111",
+            "object_type": "vehicle",
+            "object_id": "vehicle_prk1111",
+            "description": "green Subaru",
+            "plate": "PRK-1111",
+            "confidence": 0.93,
+        },
+        scenario="parked_test",
+        db_path=db_path,
+    )
+    assert visit2["decision"]["alert"] is False
+
+    # Returns after another long gap -> visit 3 -> MEDIUM alert
+    visit3 = db.ingest_frame(
+        {
+            "timestamp": "2026-12-22 12:15:00",
+            "location": "main_gate",
+            "altitude_m": 12.0,
+            "raw_text": "green Subaru returned a third time, plate PRK-1111",
+            "object_type": "vehicle",
+            "object_id": "vehicle_prk1111",
+            "description": "green Subaru",
+            "plate": "PRK-1111",
+            "confidence": 0.93,
+        },
+        scenario="parked_test",
+        db_path=db_path,
+    )
+    assert visit3["decision"]["alert"] is True
+    assert visit3["decision"]["severity"] == "MEDIUM"
+    assert "repeat_unknown_vehicle" in visit3["decision"]["rules_triggered"]
+
+
+def test_person_large_gap_is_not_loitering(tmp_path: Path):
+    """A person seen at 10:00 and again at 10:25 with nothing in between is NOT loitering."""
+    db_path = tmp_path / "test.db"
+    db.init_db(db_path=db_path, rebuild=True)
+
+    first = db.ingest_frame(
+        {
+            "timestamp": "2026-12-22 10:00:00",
+            "location": "driveway",
+            "altitude_m": 10.0,
+            "raw_text": "person walking in driveway",
+            "object_type": "person",
+            "object_id": "person_gap_test",
+            "description": "person in blue shirt",
+            "plate": None,
+            "confidence": 0.90,
+        },
+        scenario="gap_test",
+        db_path=db_path,
+    )
+    assert first["decision"]["alert"] is False
+
+    second = db.ingest_frame(
+        {
+            "timestamp": "2026-12-22 10:25:00",
+            "location": "driveway",
+            "altitude_m": 10.0,
+            "raw_text": "person seen again in driveway 25 min later",
+            "object_type": "person",
+            "object_id": "person_gap_test",
+            "description": "person in blue shirt",
+            "plate": None,
+            "confidence": 0.90,
+        },
+        scenario="gap_test",
+        db_path=db_path,
+    )
+    assert second["decision"]["alert"] is False
+    assert db.get_alerts(db_path=db_path) == []
+
