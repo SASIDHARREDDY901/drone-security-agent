@@ -268,6 +268,11 @@ def test_search_by_object_and_time(tmp_path: Path):
     assert len(driveway_vehicles) == 1
     assert driveway_vehicles[0]["plate"] == "DLV-4821"
 
+    # Search by generic word 'truck' finds the blue Ford F150 pickup truck
+    trucks = db.search_frames(query="truck", db_path=db_path)
+    assert len(trucks) == 1
+    assert trucks[0]["plate"] == "TRK-2040"
+
     # Full ISO timestamp range with no match
     empty = db.search_frames(
         query="Ford",
@@ -530,10 +535,102 @@ def test_multi_rule_explanation_and_action_cover_all_rules():
     assert "monitoring" in action.lower() or "verify" in action.lower()
 
 
-def test_app_has_no_phase3_text():
-    """UI screen must not display 'Phase 3' wording."""
+def test_app_has_no_phase_text():
+    """UI screen must not display 'Phase' wording or leftover debug text."""
     app_src = Path("app.py").read_text(encoding="utf-8")
-    assert "phase 3" not in app_src.lower()
+    assert "phase " not in app_src.lower()
+    assert "todo" not in app_src.lower()
+    assert "fixme" not in app_src.lower()
+
+
+def test_image_upload_good_bad_and_failed_api(tmp_path: Path, monkeypatch):
+    """Image upload handles a valid PNG, rejects corrupt bytes, and falls back on API failure."""
+    import io
+    from PIL import Image
+    import llm
+
+    # Good image bytes
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 64), color=(120, 120, 120)).save(buf, format="PNG")
+    good_bytes = buf.getvalue()
+
+    ok, err = llm.validate_image_bytes(good_bytes)
+    assert ok is True
+    assert err is None
+
+    # Bad / corrupted bytes
+    bad_ok, bad_err = llm.validate_image_bytes(b"not-a-real-image-file")
+    assert bad_ok is False
+    assert bad_err is not None
+    bad_res = llm.describe_uploaded_image(
+        image_bytes=b"not-a-real-image-file",
+        mime_type="image/jpeg",
+        location="main_gate",
+        timestamp="2026-12-23 12:00:00",
+        altitude_m=10.0,
+        image_name="fake.jpg",
+        use_live=False,
+    )
+    assert bad_res["frame"] is None
+    assert bad_res["error"] is not None
+
+    # Failed live API call -> clearly labelled Demo fallback
+    def _boom(api_key):
+        raise RuntimeError("simulated 503 outage")
+
+    monkeypatch.setattr(llm, "_get_client", _boom)
+    fail_res = llm.describe_uploaded_image(
+        image_bytes=good_bytes,
+        mime_type="image/png",
+        location="main_gate",
+        timestamp="2026-12-23 12:00:00",
+        altitude_m=10.0,
+        image_name="gate.png",
+        use_live=True,
+        api_key="dummy-key",
+    )
+    assert fail_res["source"] == "demo"
+    assert fail_res["model_used"] == "demo"
+    assert "503" in (fail_res["fallback_reason"] or "")
+    assert fail_res["frame"]["confidence"] < 0.60
+
+
+def test_live_fallback_chain_reports_model_used(monkeypatch):
+    """When primary model fails with 503, fallback model answers and its name is reported."""
+    import llm
+
+    class _FakeResp:
+        def __init__(self, text):
+            self.text = text
+
+    class _FakeModels:
+        def generate_content(self, model, contents):
+            if model == "gemini-3.8-flash":
+                raise RuntimeError("503 UNAVAILABLE")
+            if model == "gemini-3.5-flash":
+                return _FakeResp('{"explanation": "Covers both rules.", "recommended_action": "Check gate and keep watching."}')
+            raise AssertionError(f"Unexpected model {model}")
+
+    class _FakeClient:
+        models = _FakeModels()
+
+    monkeypatch.setattr(llm, "_get_client", lambda key: _FakeClient())
+    res = llm.generate_alert_explanation(
+        {
+            "severity": "HIGH",
+            "location": "main_gate",
+            "first_seen": "2026-12-22 23:58:00",
+            "last_seen": "2026-12-23 00:01:30",
+            "frame_count": 5,
+            "rules_triggered": ["night_gate_person", "loitering"],
+            "reasons": ["Person at main gate", "Loitering over 2m"],
+        },
+        use_live=True,
+        api_key="dummy-key",
+    )
+    assert res["source"] == "live"
+    assert res["model_used"] == "gemini-3.5-flash"
+    assert "gemini-3.8-flash" in (res["fallback_reason"] or "")
 
 
 def test_langgraph_pipeline_and_grounded_chat_no_data(tmp_path: Path):

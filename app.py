@@ -215,6 +215,7 @@ def _rebuild_scenario(scenario_name: str, use_live: bool, api_key: str | None) -
                 explanation=exp["explanation"],
                 recommended_action=exp["recommended_action"],
                 mode=exp["source"],
+                model_used=exp.get("model_used") or exp["source"],
             )
             if exp["fallback_reason"]:
                 st.session_state["last_fallback_reason"] = exp["fallback_reason"]
@@ -265,10 +266,11 @@ def main() -> None:
 
     summary_res = _get_summary(active_scenario, frames, incidents, use_live, api_key)
     effective_ai_live = use_live and summary_res["source"] == "live"
+    active_model = summary_res.get("model_used") or "demo"
     fallback_note = summary_res.get("fallback_reason") or st.session_state.get("last_fallback_reason")
 
     if effective_ai_live:
-        mode_text = f"LIVE MODE · {config.GEMINI_MODEL}"
+        mode_text = f"LIVE MODE · {active_model}"
     elif api_key and use_live:
         mode_text = "DEMO FALLBACK · Live call failed"
     else:
@@ -318,9 +320,13 @@ def main() -> None:
         st.rerun()
 
     if api_key and use_live and fallback_note:
+        if effective_ai_live:
+            note_title = f"Fallback notice (answered by {active_model}):"
+        else:
+            note_title = "Fallback notice (showing Demo fallback):"
         st.markdown(
-            f'<div class="card"><span class="muted"><strong>Fallback notice:</strong> '
-            f'Live Gemini call failed ({fallback_note}). Showing clearly labelled Demo fallback.</span></div>',
+            f'<div class="card"><span class="muted"><strong>{note_title}</strong> '
+            f'{fallback_note}</span></div>',
             unsafe_allow_html=True,
         )
 
@@ -331,8 +337,10 @@ def main() -> None:
             f'<div class="card">'
             f'<div class="kpi-label">AI Mode</div>'
             f'<div style="font-weight:600;margin-bottom:0.4rem;">{"LIVE" if effective_ai_live else "DEMO"}</div>'
-            f'<div class="kpi-label">Model Config</div>'
-            f'<div style="font-size:0.85rem;margin-bottom:0.4rem;"><code>{config.GEMINI_MODEL}</code></div>'
+            f'<div class="kpi-label">Model Answered</div>'
+            f'<div style="font-size:0.85rem;margin-bottom:0.4rem;"><code>{active_model}</code></div>'
+            f'<div class="kpi-label">Primary / Fallback</div>'
+            f'<div style="font-size:0.78rem;color:#A3A3A3;margin-bottom:0.4rem;"><code>{" -> ".join(llm.get_model_chain())}</code></div>'
             f'<div class="kpi-label">Memory Collection</div>'
             f'<div style="font-size:0.82rem;"><code>{st.session_state["memory_collection"]}</code></div>'
             f'</div>',
@@ -382,7 +390,7 @@ def main() -> None:
             st.rerun()
 
     # One-sentence summary card
-    sum_label = "LIVE summary" if summary_res["source"] == "live" else "DEMO summary (saved)"
+    sum_label = f"LIVE · {active_model}" if summary_res["source"] == "live" else "DEMO summary (saved)"
     st.markdown(
         f'<div class="card">'
         f'<div class="kpi-label">One-sentence summary · {sum_label}</div>'
@@ -424,7 +432,12 @@ def main() -> None:
             for inc in visible_incidents:
                 sev = inc["severity"]
                 review_pill = '<span class="neutral-pill">NEEDS REVIEW</span>' if inc["needs_review"] else ""
-                src_pill = '<span class="neutral-pill">LIVE AI</span>' if inc["mode"] == "live" else '<span class="neutral-pill">DEMO</span>'
+                inc_model = inc.get("model_used") or inc["mode"]
+                src_pill = (
+                    f'<span class="neutral-pill">LIVE · {inc_model}</span>'
+                    if inc["mode"] == "live"
+                    else '<span class="neutral-pill">DEMO</span>'
+                )
                 dur_text = _format_duration(inc["duration_seconds"])
                 rules_text = ", ".join(inc["rules_triggered"])
 
@@ -522,36 +535,51 @@ def main() -> None:
         up_alt = u3.number_input("Altitude (m)", value=10.0, min_value=1.0, max_value=120.0, key="up_alt")
 
         if up_file is not None:
-            st.image(up_file, caption=up_file.name, width=380)
-            if st.button("Analyze image with agent", width="content"):
-                with st.spinner("Running perceive -> remember -> decide -> act..."):
-                    res = agent.run_image_pipeline(
-                        image_bytes=up_file.getvalue(),
-                        mime_type=up_file.type or "image/jpeg",
-                        image_name=up_file.name,
-                        location=up_loc,
-                        timestamp=up_time.strip(),
-                        altitude_m=float(up_alt),
-                        scenario=active_scenario,
-                        use_live=use_live,
-                        api_key=api_key,
-                    )
-                src_label = "LIVE Vision" if res.get("llm_source") == "live" else "DEMO fallback"
-                parsed = res["parsed_frame"]
-                dec = res["decision"]
+            raw_bytes = up_file.getvalue()
+            is_valid, img_err = llm.validate_image_bytes(raw_bytes)
+            if not is_valid:
                 st.markdown(
-                    f'<div class="card">'
-                    f'<div class="kpi-label">Analyzed via {src_label}</div>'
-                    f'<div><strong>Detected:</strong> {parsed["raw_text"]} '
-                    f'(type: <code>{parsed["object_type"]}</code>, conf: {int(parsed["confidence"]*100)}%)</div>'
-                    f'<div class="muted" style="margin-top:0.2rem;">'
-                    f'Rule result: {"Incident " + str(dec["severity"]) if dec["alert"] else "Logged only (no incident)"}'
-                    f'</div>'
-                    f'</div>',
+                    f'<div class="card"><span class="muted"><strong>Could not read image:</strong> {img_err}</span></div>',
                     unsafe_allow_html=True,
                 )
-                if res.get("fallback_reason"):
-                    st.markdown(f'<span class="muted">Fallback reason: {res["fallback_reason"]}</span>', unsafe_allow_html=True)
+            else:
+                st.image(raw_bytes, caption=up_file.name, width=380)
+                if st.button("Analyze image with agent", width="content"):
+                    with st.spinner("Running perceive -> remember -> decide -> act..."):
+                        try:
+                            res = agent.run_image_pipeline(
+                                image_bytes=raw_bytes,
+                                mime_type=up_file.type or "image/jpeg",
+                                image_name=up_file.name,
+                                location=up_loc,
+                                timestamp=up_time.strip(),
+                                altitude_m=float(up_alt),
+                                scenario=active_scenario,
+                                use_live=use_live,
+                                api_key=api_key,
+                            )
+                            model_lbl = res.get("model_used") or "demo"
+                            src_label = f"LIVE Vision · {model_lbl}" if res.get("llm_source") == "live" else "DEMO fallback"
+                            parsed = res["parsed_frame"]
+                            dec = res["decision"]
+                            st.markdown(
+                                f'<div class="card">'
+                                f'<div class="kpi-label">Analyzed via {src_label}</div>'
+                                f'<div><strong>Detected:</strong> {parsed["raw_text"]} '
+                                f'(type: <code>{parsed["object_type"]}</code>, conf: {int(parsed["confidence"]*100)}%)</div>'
+                                f'<div class="muted" style="margin-top:0.2rem;">'
+                                f'Rule result: {"Incident " + str(dec["severity"]) if dec["alert"] else "Logged only (no incident)"}'
+                                f'</div>'
+                                f'</div>',
+                                unsafe_allow_html=True,
+                            )
+                            if res.get("fallback_reason"):
+                                st.markdown(f'<span class="muted">Fallback reason: {res["fallback_reason"]}</span>', unsafe_allow_html=True)
+                        except ValueError as exc:
+                            st.markdown(
+                                f'<div class="card"><span class="muted"><strong>Invalid image:</strong> {exc}</span></div>',
+                                unsafe_allow_html=True,
+                            )
 
     # --- Chat Tab ---
     with tab_chat:
@@ -572,7 +600,8 @@ def main() -> None:
                 api_key=api_key,
             )
             src = ans["source"].upper()
-            meta = f"Source: {src} · Matched {len(ans['matched_incidents'])} incident(s), {len(ans['matched_frames'])} frame(s)"
+            model_used = ans.get("model_used") or ans["source"]
+            meta = f"Source: {src} · Model: {model_used} · Matched {len(ans['matched_incidents'])} incident(s), {len(ans['matched_frames'])} frame(s)"
             if ans.get("fallback_reason"):
                 meta += f" · Fallback: {ans['fallback_reason']}"
             st.session_state["chat_history"].append(

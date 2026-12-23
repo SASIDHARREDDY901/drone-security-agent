@@ -36,12 +36,13 @@ class AgentState(TypedDict, total=False):
     explanation: str
     recommended_action: str
     llm_source: str
+    model_used: str
     fallback_reason: str | None
 
 
 def perceive_node(state: AgentState) -> dict[str, Any]:
     """Parse a simulated text frame or describe an uploaded image via Gemini Vision."""
-    if state.get("image_bytes"):
+    if state.get("image_bytes") is not None:
         vis = llm.describe_uploaded_image(
             image_bytes=state["image_bytes"],
             mime_type=state.get("image_mime_type") or "image/jpeg",
@@ -52,18 +53,23 @@ def perceive_node(state: AgentState) -> dict[str, Any]:
             use_live=bool(state.get("use_live", True)),
             api_key=state.get("api_key"),
         )
+        if vis.get("error"):
+            raise ValueError(vis["error"])
         return {
             "parsed_frame": vis["frame"],
             "llm_source": vis["source"],
+            "model_used": vis.get("model_used") or "demo",
             "fallback_reason": vis["fallback_reason"],
         }
 
     frame = dict(state["raw_frame"] or {})
-    frame.setdefault("mode", "live" if (state.get("use_live") and (state.get("api_key") or llm.get_api_key())) else "demo")
+    default_mode = "live" if (state.get("use_live") and (state.get("api_key") or llm.get_api_key())) else "demo"
+    frame.setdefault("mode", default_mode)
     frame.setdefault("source", "simulated")
     return {
         "parsed_frame": frame,
         "llm_source": frame["mode"],
+        "model_used": "demo" if frame["mode"] == "demo" else config.GEMINI_MODEL,
         "fallback_reason": None,
     }
 
@@ -129,6 +135,7 @@ def act_node(state: AgentState) -> dict[str, Any]:
     explanation = ""
     recommended_action = ""
     source = state.get("llm_source", "demo")
+    model_used = state.get("model_used", "demo")
     fallback_reason = state.get("fallback_reason")
 
     if alert_id is not None:
@@ -142,12 +149,14 @@ def act_node(state: AgentState) -> dict[str, Any]:
             explanation = exp_res["explanation"]
             recommended_action = exp_res["recommended_action"]
             source = exp_res["source"]
+            model_used = exp_res.get("model_used") or source
             fallback_reason = exp_res["fallback_reason"] or fallback_reason
             db.update_incident_explanation(
                 alert_id=alert_id,
                 explanation=explanation,
                 recommended_action=recommended_action,
                 mode=source,
+                model_used=model_used,
                 db_path=db_path,
             )
 
@@ -159,6 +168,7 @@ def act_node(state: AgentState) -> dict[str, Any]:
         "explanation": explanation,
         "recommended_action": recommended_action,
         "llm_source": source,
+        "model_used": model_used,
         "fallback_reason": fallback_reason,
     }
 

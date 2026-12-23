@@ -1,5 +1,6 @@
-"""Gemini LLM & Vision helpers with explicit Live/Demo labeling and safe fallback."""
+"""Gemini LLM & Vision helpers with live model fallback chain and Demo fallback."""
 
+import io
 import json
 import os
 import re
@@ -25,10 +26,46 @@ def get_api_key() -> str | None:
     return None
 
 
+def get_model_chain() -> list[str]:
+    """Return ordered list of Gemini models to try (primary first, then fallbacks)."""
+    chain = [config.GEMINI_MODEL, *config.GEMINI_FALLBACK_MODELS]
+    return list(dict.fromkeys(chain))
+
+
 def _get_client(api_key: str):
     from google import genai
 
     return genai.Client(api_key=api_key)
+
+
+def _generate_with_fallback(client: Any, contents: Any) -> tuple[Any, str, list[str]]:
+    """Call Gemini models in order until one succeeds.
+
+    Returns (response, model_used, errors_from_failed_attempts).
+    """
+    errors: list[str] = []
+    for model_name in get_model_chain():
+        try:
+            resp = client.models.generate_content(model=model_name, contents=contents)
+            return resp, model_name, errors
+        except Exception as exc:
+            short = str(exc).splitlines()[0][:180]
+            errors.append(f"{model_name}: {short}")
+    raise RuntimeError(" | ".join(errors) or "All Gemini models failed.")
+
+
+def validate_image_bytes(image_bytes: bytes | None) -> tuple[bool, str | None]:
+    """Verify uploaded bytes represent a real, readable image."""
+    if not image_bytes:
+        return False, "Uploaded file is empty."
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(image_bytes)) as img:
+            img.verify()
+        return True, None
+    except Exception as exc:
+        return False, f"Invalid or corrupted image file ({type(exc).__name__})."
 
 
 def _extract_json(text: str) -> dict[str, Any]:
@@ -41,20 +78,35 @@ def _extract_json(text: str) -> dict[str, Any]:
 
 
 def test_live_connection(api_key: str | None = None) -> dict:
-    """Run a tiny real call to config.GEMINI_MODEL to verify the API key works."""
+    """Run a tiny real call through the live fallback chain to verify the API key works."""
     key = api_key or get_api_key()
     if not key:
-        return {"ok": False, "model": config.GEMINI_MODEL, "error": "No GEMINI_API_KEY configured."}
+        return {
+            "ok": False,
+            "model_used": None,
+            "attempted": [],
+            "error": "No GEMINI_API_KEY configured.",
+        }
     try:
         client = _get_client(key)
-        resp = client.models.generate_content(
-            model=config.GEMINI_MODEL,
-            contents="Reply with the single word OK.",
+        resp, model_used, prior_errors = _generate_with_fallback(
+            client, "Reply with the single word OK."
         )
         reply = (resp.text or "").strip()
-        return {"ok": True, "model": config.GEMINI_MODEL, "reply": reply, "error": None}
+        return {
+            "ok": True,
+            "model_used": model_used,
+            "prior_errors": prior_errors,
+            "reply": reply,
+            "error": None,
+        }
     except Exception as exc:
-        return {"ok": False, "model": config.GEMINI_MODEL, "error": str(exc)}
+        return {
+            "ok": False,
+            "model_used": None,
+            "prior_errors": [],
+            "error": str(exc),
+        }
 
 
 def generate_alert_explanation(
@@ -76,6 +128,7 @@ def generate_alert_explanation(
             "explanation": demo_exp,
             "recommended_action": demo_act,
             "source": "demo",
+            "model_used": "demo",
             "fallback_reason": "No GEMINI_API_KEY configured" if use_live else None,
         }
 
@@ -94,7 +147,7 @@ def generate_alert_explanation(
     )
     try:
         client = _get_client(key)
-        resp = client.models.generate_content(model=config.GEMINI_MODEL, contents=prompt)
+        resp, model_used, prior_errors = _generate_with_fallback(client, prompt)
         data = _extract_json(resp.text or "{}")
         exp = str(data.get("explanation", "")).strip()
         act = str(data.get("recommended_action", "")).strip()
@@ -104,13 +157,15 @@ def generate_alert_explanation(
             "explanation": exp,
             "recommended_action": act,
             "source": "live",
-            "fallback_reason": None,
+            "model_used": model_used,
+            "fallback_reason": " | ".join(prior_errors) if prior_errors else None,
         }
     except Exception as exc:
         return {
             "explanation": demo_exp,
             "recommended_action": demo_act,
             "source": "demo",
+            "model_used": "demo",
             "fallback_reason": str(exc),
         }
 
@@ -132,6 +187,7 @@ def generate_scenario_summary(
         return {
             "summary": demo_summary,
             "source": "demo",
+            "model_used": "demo",
             "fallback_reason": "No GEMINI_API_KEY configured" if use_live else None,
         }
 
@@ -153,15 +209,21 @@ def generate_scenario_summary(
     )
     try:
         client = _get_client(key)
-        resp = client.models.generate_content(model=config.GEMINI_MODEL, contents=prompt)
+        resp, model_used, prior_errors = _generate_with_fallback(client, prompt)
         summary = (resp.text or "").strip().replace("\n", " ")
         if not summary:
             raise ValueError("Empty summary from model.")
-        return {"summary": summary, "source": "live", "fallback_reason": None}
+        return {
+            "summary": summary,
+            "source": "live",
+            "model_used": model_used,
+            "fallback_reason": " | ".join(prior_errors) if prior_errors else None,
+        }
     except Exception as exc:
         return {
             "summary": demo_summary,
             "source": "demo",
+            "model_used": "demo",
             "fallback_reason": str(exc),
         }
 
@@ -176,7 +238,17 @@ def describe_uploaded_image(
     use_live: bool = True,
     api_key: str | None = None,
 ) -> dict:
-    """Describe an uploaded image with Gemini Vision (or Demo fallback) into a frame dict."""
+    """Validate and describe an uploaded image with Gemini Vision (or Demo fallback)."""
+    ok, img_err = validate_image_bytes(image_bytes)
+    if not ok:
+        return {
+            "frame": None,
+            "source": "error",
+            "model_used": None,
+            "fallback_reason": None,
+            "error": img_err,
+        }
+
     fallback_frame = {
         "timestamp": timestamp,
         "location": location,
@@ -197,7 +269,9 @@ def describe_uploaded_image(
         return {
             "frame": fallback_frame,
             "source": "demo",
+            "model_used": "demo",
             "fallback_reason": "No GEMINI_API_KEY configured" if use_live else None,
+            "error": None,
         }
 
     try:
@@ -214,10 +288,7 @@ def describe_uploaded_image(
             '"confidence": 0.0 to 1.0}'
         )
         part = types.Part.from_bytes(data=image_bytes, mime_type=mime_type)
-        resp = client.models.generate_content(
-            model=config.GEMINI_MODEL,
-            contents=[part, prompt],
-        )
+        resp, model_used, prior_errors = _generate_with_fallback(client, [part, prompt])
         data = _extract_json(resp.text or "{}")
         obj_type = str(data.get("object_type", "unknown")).strip().lower()
         if obj_type not in ("person", "vehicle", "unknown"):
@@ -242,12 +313,20 @@ def describe_uploaded_image(
             "mode": "live",
             "image_name": image_name,
         }
-        return {"frame": frame, "source": "live", "fallback_reason": None}
+        return {
+            "frame": frame,
+            "source": "live",
+            "model_used": model_used,
+            "fallback_reason": " | ".join(prior_errors) if prior_errors else None,
+            "error": None,
+        }
     except Exception as exc:
         return {
             "frame": fallback_frame,
             "source": "demo",
+            "model_used": "demo",
             "fallback_reason": str(exc),
+            "error": None,
         }
 
 
@@ -264,10 +343,10 @@ def answer_chat_question(
         return {
             "answer": "I don't have any stored events matching that question.",
             "source": "grounded_search",
+            "model_used": "sqlite_search",
             "fallback_reason": None,
         }
 
-    # Build factual fallback answer directly from stored SQLite records
     lines = ["[DEMO] Based on stored events:"]
     for inc in matched_incidents[:4]:
         lines.append(
@@ -284,6 +363,7 @@ def answer_chat_question(
         return {
             "answer": demo_answer,
             "source": "demo",
+            "model_used": "demo",
             "fallback_reason": "No GEMINI_API_KEY configured" if use_live else None,
         }
 
@@ -322,14 +402,20 @@ def answer_chat_question(
     )
     try:
         client = _get_client(key)
-        resp = client.models.generate_content(model=config.GEMINI_MODEL, contents=prompt)
+        resp, model_used, prior_errors = _generate_with_fallback(client, prompt)
         answer = (resp.text or "").strip()
         if not answer:
             raise ValueError("Empty chat response from model.")
-        return {"answer": answer, "source": "live", "fallback_reason": None}
+        return {
+            "answer": answer,
+            "source": "live",
+            "model_used": model_used,
+            "fallback_reason": " | ".join(prior_errors) if prior_errors else None,
+        }
     except Exception as exc:
         return {
             "answer": demo_answer,
             "source": "demo",
+            "model_used": "demo",
             "fallback_reason": str(exc),
         }

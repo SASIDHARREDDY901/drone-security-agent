@@ -37,6 +37,9 @@ class LocalHashEmbeddingFunction(EmbeddingFunction):
     def name() -> str:
         return "local_hash_demo"
 
+    def get_config(self) -> dict[str, Any]:
+        return {"dim": _DEMO_DIM}
+
     def __call__(self, input: Documents) -> Embeddings:  # noqa: A002
         vectors: list[list[float]] = []
         for text in input:
@@ -65,6 +68,9 @@ class GeminiEmbeddingFunction(EmbeddingFunction):
     @staticmethod
     def name() -> str:
         return "gemini_live_embeddings"
+
+    def get_config(self) -> dict[str, Any]:
+        return {"model_name": self._model_name}
 
     def __call__(self, input: Documents) -> Embeddings:  # noqa: A002
         from google import genai

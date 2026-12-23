@@ -79,6 +79,7 @@ def init_db(db_path: Path | str = config.DB_PATH, rebuild: bool = False) -> None
                 explanation TEXT NOT NULL DEFAULT '',
                 recommended_action TEXT NOT NULL DEFAULT '',
                 mode TEXT NOT NULL DEFAULT 'demo',
+                model_used TEXT NOT NULL DEFAULT 'demo',
                 FOREIGN KEY (frame_id) REFERENCES frames(id) ON DELETE CASCADE
             );
             """
@@ -389,17 +390,19 @@ def update_incident_explanation(
     explanation: str,
     recommended_action: str,
     mode: str,
+    model_used: str | None = None,
     db_path: Path | str = config.DB_PATH,
 ) -> bool:
-    """Update an incident's explanation, recommended action, and source mode."""
+    """Update an incident's explanation, recommended action, source mode, and model used."""
+    resolved_model = model_used or ("demo" if mode == "demo" else config.GEMINI_MODEL)
     with get_connection(db_path) as conn:
         cur = conn.execute(
             """
             UPDATE alerts
-            SET explanation = ?, recommended_action = ?, mode = ?
+            SET explanation = ?, recommended_action = ?, mode = ?, model_used = ?
             WHERE id = ?
             """,
-            (explanation, recommended_action, mode, alert_id),
+            (explanation, recommended_action, mode, resolved_model, alert_id),
         )
         return cur.rowcount > 0
 

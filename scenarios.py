@@ -9,7 +9,7 @@ SCENARIOS = {
             "raw_text": "blue Ford F150 at main gate",
             "object_type": "vehicle",
             "object_id": "vehicle_ford_f150",
-            "description": "blue Ford F150",
+            "description": "blue Ford F150 pickup truck",
             "plate": "TRK-2040",
             "confidence": 0.94,
             "source": "simulated",
